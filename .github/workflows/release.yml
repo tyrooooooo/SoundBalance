@@ -2,28 +2,38 @@ name: Build and Release Windows EXE
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'build.bat'
+      - '.github/workflows/release.yml'
     tags:
       - 'v*'
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
 
 jobs:
-  build-windows:
+  build:
     runs-on: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup MSVC Compiler
+      - name: Add MSVC to PATH
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Run build.bat
-        run: .\build.bat
+      - name: Build SoundBalance.exe
+        run: build.bat
 
-      - name: Publish GitHub Release
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: SoundBalance.exe
-          generate_release_notes: true
