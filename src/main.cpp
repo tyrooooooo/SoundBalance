@@ -10,6 +10,7 @@
 #include <audiopolicy.h>
 #include <audioclient.h>
 #include <functiondiscoverykeys_devpkey.h>
+#include <winhttp.h>
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -31,6 +33,7 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "winhttp.lib")
 
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
@@ -41,6 +44,9 @@
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
+#ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+#define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
+#endif
 
 namespace {
 
@@ -48,11 +54,13 @@ constexpr UINT WM_TRAYICON = WM_APP + 1;
 constexpr UINT WM_AUDIO_DEVICE_CHANGED = WM_APP + 2;
 constexpr UINT WM_AUDIO_SESSION_CREATED = WM_APP + 3;
 constexpr UINT WM_SHOW_EXISTING_FLYOUT = WM_APP + 4;
+constexpr UINT WM_UPDATE_CHECK_DONE = WM_APP + 5;
 constexpr UINT TRAY_ICON_ID = 1001;
 constexpr UINT IDI_APP_ICON = 101;
 
 constexpr UINT ID_MENU_STARTUP = 2002;
 constexpr UINT ID_MENU_EXIT = 2003;
+constexpr UINT ID_MENU_UPDATE = 2004;
 constexpr UINT ID_MENU_VIZ_OFF = 2100;
 constexpr UINT ID_MENU_VIZ_HORIZON = 2101;
 constexpr UINT ID_MENU_VIZ_TRACK = 2102;
@@ -101,6 +109,10 @@ constexpr int BTN_X = FLYOUT_W - PAD_X - BTN_W;
 constexpr int BTN_Y = 14;
 
 const wchar_t* kAppName = L"SoundBalance";
+const wchar_t* kAppVersion = L"1.1.0";
+const wchar_t* kGithubOwner = L"tyrooooooo";
+const wchar_t* kGithubRepo = L"SoundBalance";
+const wchar_t* kReleasesFallbackUrl = L"https://github.com/tyrooooooo/SoundBalance/releases/latest";
 const wchar_t* kRunRegPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const wchar_t* kFlyoutClass = L"SoundBalanceFlyoutWnd";
 const wchar_t* kHostClass = L"SoundBalanceHostWnd";
@@ -189,6 +201,12 @@ struct AppState {
 
     std::atomic<bool> testPlaying{ false };
     std::thread testThread;
+
+    // GitHub release update check state
+    bool updateAvailable = false;
+    std::wstring latestVersion;
+    std::wstring latestReleaseUrl = kReleasesFallbackUrl;
+    std::atomic<bool> updateCheckInFlight{ false };
 
     std::map<std::wstring, int> deviceBalances;
     std::mutex stateMutex;
@@ -988,9 +1006,13 @@ HICON CreateBypassedTrayIcon(HICON baseIcon) {
 void UpdateTrayIcon() {
     if (!g_app.hostHwnd) return;
     bool byp = false;
+    bool hasUpd = false;
+    std::wstring updVer;
     {
         std::lock_guard<std::mutex> lock(g_app.stateMutex);
         byp = g_app.bypassed;
+        hasUpd = g_app.updateAvailable;
+        updVer = g_app.latestVersion;
     }
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
@@ -998,8 +1020,215 @@ void UpdateTrayIcon() {
     nid.uID = TRAY_ICON_ID;
     nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     nid.hIcon = (byp && g_app.trayIconBypassed) ? g_app.trayIconBypassed : g_app.trayIcon;
-    wcscpy_s(nid.szTip, byp ? L"Sound Balance (Off)" : L"Sound Balance");
+    std::wstring tip = byp ? L"Sound Balance (Off)" : L"Sound Balance";
+    if (hasUpd && !updVer.empty()) {
+        tip += L" - Update " + updVer + L" available";
+    }
+    wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+// -----------------------------------------------------------------------------
+// GitHub Releases Update Checker (read-only public API, no keys required)
+// -----------------------------------------------------------------------------
+struct UpdateCheckResult {
+    bool manual = false;
+    bool success = false;
+    bool hasUpdate = false;
+    std::wstring latestTag;
+    std::wstring releaseUrl;
+};
+
+std::array<int, 3> ParseVersionParts(const std::wstring& raw) {
+    std::array<int, 3> parts{ 0, 0, 0 };
+    size_t i = 0;
+    while (i < raw.size() && (raw[i] == L' ' || raw[i] == L'\t')) ++i;
+    if (i < raw.size() && (raw[i] == L'v' || raw[i] == L'V')) ++i;
+
+    for (int idx = 0; idx < 3 && i < raw.size(); ++idx) {
+        int val = 0;
+        bool hasDigit = false;
+        while (i < raw.size() && raw[i] >= L'0' && raw[i] <= L'9') {
+            val = val * 10 + (raw[i] - L'0');
+            hasDigit = true;
+            ++i;
+        }
+        if (!hasDigit) break;
+        parts[idx] = val;
+        if (i < raw.size() && raw[i] == L'.') {
+            ++i;
+        } else {
+            break;
+        }
+    }
+    return parts;
+}
+
+bool IsNewerVersion(const std::wstring& remoteTag, const std::wstring& currentVer) {
+    auto remote = ParseVersionParts(remoteTag);
+    auto current = ParseVersionParts(currentVer);
+    for (size_t i = 0; i < 3; ++i) {
+        if (remote[i] != current[i]) return remote[i] > current[i];
+    }
+    return false;
+}
+
+std::string ExtractJsonStringField(const std::string& json, const std::string& fieldName) {
+    std::string key = "\"" + fieldName + "\"";
+    size_t pos = json.find(key);
+    if (pos == std::string::npos) return {};
+    pos = json.find(':', pos + key.size());
+    if (pos == std::string::npos) return {};
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+    if (pos >= json.size() || json[pos] != '"') return {};
+    ++pos;
+
+    std::string out;
+    while (pos < json.size() && json[pos] != '"') {
+        if (json[pos] == '\\' && pos + 1 < json.size()) {
+            ++pos;
+            char esc = json[pos];
+            if (esc == '"' || esc == '\\' || esc == '/') out += esc;
+            else if (esc == 'n') out += '\n';
+            else if (esc == 'r') out += '\r';
+            else if (esc == 't') out += '\t';
+            else out += esc;
+            ++pos;
+        } else {
+            out += json[pos++];
+        }
+    }
+    return out;
+}
+
+void ShowTrayBalloon(const std::wstring& title, const std::wstring& body) {
+    if (!g_app.hostHwnd) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_app.hostHwnd;
+    nid.uID = TRAY_ICON_ID;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    wcsncpy_s(nid.szInfoTitle, title.c_str(), _TRUNCATE);
+    wcsncpy_s(nid.szInfo, body.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void OpenReleasesPage() {
+    std::wstring url;
+    {
+        std::lock_guard<std::mutex> lock(g_app.stateMutex);
+        url = g_app.latestReleaseUrl.empty() ? std::wstring(kReleasesFallbackUrl) : g_app.latestReleaseUrl;
+    }
+    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void StartUpdateCheck(bool manual) {
+    if (!g_app.hostHwnd) return;
+    bool expected = false;
+    if (!g_app.updateCheckInFlight.compare_exchange_strong(expected, true)) {
+        return;
+    }
+
+    HWND hostHwnd = g_app.hostHwnd;
+    std::wstring owner = kGithubOwner;
+    std::wstring repo = kGithubRepo;
+    std::wstring currentVer = kAppVersion;
+    std::wstring fallbackUrl = kReleasesFallbackUrl;
+
+    std::thread([hostHwnd, manual, owner, repo, currentVer, fallbackUrl]() {
+        if (!manual) {
+            Sleep(3500);
+            if (!IsWindow(hostHwnd)) return;
+        }
+
+        auto* result = new UpdateCheckResult();
+        result->manual = manual;
+        result->releaseUrl = fallbackUrl;
+
+        HINTERNET hSession = WinHttpOpen(
+            L"SoundBalance-Updater/1.1",
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0);
+        if (!hSession) {
+            hSession = WinHttpOpen(
+                L"SoundBalance-Updater/1.1",
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                WINHTTP_NO_PROXY_NAME,
+                WINHTTP_NO_PROXY_BYPASS,
+                0);
+        }
+
+        if (hSession) {
+            WinHttpSetTimeouts(hSession, 5000, 5000, 5000, 5000);
+            HINTERNET hConnect = WinHttpConnect(hSession, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+            if (hConnect) {
+                std::wstring path = L"/repos/" + owner + L"/" + repo + L"/releases/latest";
+                HINTERNET hRequest = WinHttpOpenRequest(
+                    hConnect,
+                    L"GET",
+                    path.c_str(),
+                    nullptr,
+                    WINHTTP_NO_REFERER,
+                    WINHTTP_DEFAULT_ACCEPT_TYPES,
+                    WINHTTP_FLAG_SECURE);
+                if (hRequest) {
+                    const wchar_t* headers = L"Accept: application/vnd.github+json\r\n";
+                    if (WinHttpSendRequest(hRequest, headers, static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                        WinHttpReceiveResponse(hRequest, nullptr)) {
+
+                        DWORD statusCode = 0;
+                        DWORD statusSize = sizeof(statusCode);
+                        if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                                WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX)) {
+                            if (statusCode == 200) {
+                                std::string body;
+                                constexpr size_t kMaxBodyBytes = 262144;
+                                DWORD avail = 0;
+                                while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0 && body.size() < kMaxBodyBytes) {
+                                    DWORD toRead = (std::min)(avail, static_cast<DWORD>(kMaxBodyBytes - body.size()));
+                                    size_t oldSize = body.size();
+                                    body.resize(oldSize + toRead);
+                                    DWORD bytesRead = 0;
+                                    if (!WinHttpReadData(hRequest, body.data() + oldSize, toRead, &bytesRead) || bytesRead == 0) {
+                                        body.resize(oldSize);
+                                        break;
+                                    }
+                                    body.resize(oldSize + bytesRead);
+                                }
+
+                                std::string tagUtf8 = ExtractJsonStringField(body, "tag_name");
+                                if (!tagUtf8.empty()) {
+                                    result->success = true;
+                                    result->latestTag = Utf8ToWide(tagUtf8);
+                                    result->hasUpdate = IsNewerVersion(result->latestTag, currentVer);
+
+                                    std::string htmlUrlUtf8 = ExtractJsonStringField(body, "html_url");
+                                    if (htmlUrlUtf8.rfind("https://github.com/", 0) == 0 &&
+                                        htmlUrlUtf8.find("/releases/") != std::string::npos) {
+                                        result->releaseUrl = Utf8ToWide(htmlUrlUtf8);
+                                    }
+                                }
+                            } else if (statusCode == 404) {
+                                result->success = true;
+                                result->hasUpdate = false;
+                            }
+                        }
+                    }
+                    WinHttpCloseHandle(hRequest);
+                }
+                WinHttpCloseHandle(hConnect);
+            }
+            WinHttpCloseHandle(hSession);
+        }
+
+        if (!IsWindow(hostHwnd) || !PostMessageW(hostHwnd, WM_UPDATE_CHECK_DONE, 0, reinterpret_cast<LPARAM>(result))) {
+            delete result;
+        }
+    }).detach();
 }
 
 HICON CreateAppTrayIcon() {
@@ -1744,9 +1973,13 @@ void ShowTrayContextMenu() {
     GetCursorPos(&pt);
 
     int curViz = VIZ_OFF;
+    bool hasUpd = false;
+    std::wstring latestVer;
     {
         std::lock_guard<std::mutex> lock(g_app.stateMutex);
         curViz = g_app.vizMode;
+        hasUpd = g_app.updateAvailable;
+        latestVer = g_app.latestVersion;
     }
 
     HMENU vizMenu = CreatePopupMenu();
@@ -1756,8 +1989,16 @@ void ShowTrayContextMenu() {
     AppendMenuW(vizMenu, MF_STRING | ((curViz == VIZ_THUMB_HALO) ? MF_CHECKED : MF_UNCHECKED), ID_MENU_VIZ_HALO, L"Thumb Beat Halo");
 
     HMENU menu = CreatePopupMenu();
+    if (hasUpd) {
+        std::wstring updLabel = L"Update available (" + latestVer + L")...";
+        AppendMenuW(menu, MF_STRING, ID_MENU_UPDATE, updLabel.c_str());
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(vizMenu), L"Audio Graph");
     AppendMenuW(menu, MF_STRING | (IsStartupEnabled() ? MF_CHECKED : MF_UNCHECKED), ID_MENU_STARTUP, L"Start with Windows");
+    if (!hasUpd) {
+        AppendMenuW(menu, MF_STRING, ID_MENU_UPDATE, L"Check for Updates");
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_MENU_EXIT, L"Exit");
 
@@ -1780,6 +2021,12 @@ void ShowTrayContextMenu() {
         }
     } else if (cmd == ID_MENU_STARTUP) {
         SetStartupEnabled(!IsStartupEnabled());
+    } else if (cmd == ID_MENU_UPDATE) {
+        if (hasUpd) {
+            OpenReleasesPage();
+        } else {
+            StartUpdateCheck(true);
+        }
     } else if (cmd == ID_MENU_EXIT) {
         StopTestTone();
         StopVizCapture();
@@ -2196,6 +2443,17 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 ShowTrayContextMenu();
                 return 0;
             }
+            if (ev == NIN_BALLOONUSERCLICK) {
+                bool hasUpd = false;
+                {
+                    std::lock_guard<std::mutex> lock(g_app.stateMutex);
+                    hasUpd = g_app.updateAvailable;
+                }
+                if (hasUpd) {
+                    OpenReleasesPage();
+                }
+                return 0;
+            }
             break;
         }
 
@@ -2224,6 +2482,34 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_SHOW_EXISTING_FLYOUT:
             ShowFlyoutAtTray();
             return 0;
+
+        case WM_UPDATE_CHECK_DONE: {
+            std::unique_ptr<UpdateCheckResult> res(reinterpret_cast<UpdateCheckResult*>(lParam));
+            g_app.updateCheckInFlight.store(false);
+            if (!res) return 0;
+
+            if (res->success && res->hasUpdate) {
+                {
+                    std::lock_guard<std::mutex> lock(g_app.stateMutex);
+                    g_app.updateAvailable = true;
+                    g_app.latestVersion = res->latestTag;
+                    if (!res->releaseUrl.empty()) {
+                        g_app.latestReleaseUrl = res->releaseUrl;
+                    }
+                }
+                UpdateTrayIcon();
+                std::wstring body = L"Version " + res->latestTag + L" is ready. Click here to download.";
+                ShowTrayBalloon(L"Sound Balance update available", body);
+            } else if (res->manual) {
+                if (res->success) {
+                    std::wstring body = std::wstring(L"You're running the latest version (v") + kAppVersion + L").";
+                    ShowTrayBalloon(L"Sound Balance is up to date", body);
+                } else {
+                    ShowTrayBalloon(L"Update check failed", L"Couldn't reach GitHub right now. Try again later.");
+                }
+            }
+            return 0;
+        }
 
         case WM_QUERYENDSESSION:
         case WM_ENDSESSION:
@@ -2354,6 +2640,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
 
     nid.uVersion = NOTIFYICON_VERSION_4;
     Shell_NotifyIconW(NIM_SETVERSION, &nid);
+
+    StartUpdateCheck(false);
 
     bool isAutoStart = (lpCmdLine && wcsstr(lpCmdLine, L"--startup") != nullptr);
     if (!isAutoStart) {
