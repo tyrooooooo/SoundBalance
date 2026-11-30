@@ -11,6 +11,7 @@
 #include <audioclient.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <winhttp.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <array>
@@ -55,6 +56,7 @@ constexpr UINT WM_AUDIO_DEVICE_CHANGED = WM_APP + 2;
 constexpr UINT WM_AUDIO_SESSION_CREATED = WM_APP + 3;
 constexpr UINT WM_SHOW_EXISTING_FLYOUT = WM_APP + 4;
 constexpr UINT WM_UPDATE_CHECK_DONE = WM_APP + 5;
+constexpr UINT WM_UPDATE_DOWNLOAD_DONE = WM_APP + 6;
 constexpr UINT TRAY_ICON_ID = 1001;
 constexpr UINT IDI_APP_ICON = 101;
 
@@ -109,7 +111,7 @@ constexpr int BTN_X = FLYOUT_W - PAD_X - BTN_W;
 constexpr int BTN_Y = 14;
 
 const wchar_t* kAppName = L"SoundBalance";
-const wchar_t* kAppVersion = L"1.1.0";
+const wchar_t* kAppVersion = L"1.2.0";
 const wchar_t* kGithubOwner = L"tyrooooooo";
 const wchar_t* kGithubRepo = L"SoundBalance";
 const wchar_t* kReleasesFallbackUrl = L"https://github.com/tyrooooooo/SoundBalance/releases/latest";
@@ -118,6 +120,8 @@ const wchar_t* kFlyoutClass = L"SoundBalanceFlyoutWnd";
 const wchar_t* kHostClass = L"SoundBalanceHostWnd";
 const wchar_t* kTipClass = L"SoundBalanceTipWnd";
 const wchar_t* kNoticeClass = L"SoundBalanceNoticeWnd";
+const wchar_t* kSetupClass = L"SoundBalanceSetupWnd";
+const wchar_t* kAppRegPath = L"Software\\SoundBalance";
 
 constexpr GUID kSubFormatFloat = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 constexpr GUID kSubFormatPcm   = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
@@ -206,7 +210,9 @@ struct AppState {
     bool updateAvailable = false;
     std::wstring latestVersion;
     std::wstring latestReleaseUrl = kReleasesFallbackUrl;
+    std::wstring latestDownloadUrl;
     std::atomic<bool> updateCheckInFlight{ false };
+    std::atomic<bool> updateDownloadInFlight{ false };
 
     std::map<std::wstring, int> deviceBalances;
     std::mutex stateMutex;
@@ -360,15 +366,19 @@ bool IsStartupEnabled() {
     return (res == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && size > 0);
 }
 
-void SetStartupEnabled(bool enable) {
+void SetStartupEnabled(bool enable, const std::wstring& overrideExePath = L"") {
     HKEY hKey = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunRegPath, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
         return;
     }
     if (enable) {
-        wchar_t exePath[MAX_PATH] = {};
-        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        std::wstring quoted = std::wstring(L"\"") + exePath + L"\" --startup";
+        std::wstring target = overrideExePath;
+        if (target.empty()) {
+            wchar_t exePath[MAX_PATH] = {};
+            GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+            target = exePath;
+        }
+        std::wstring quoted = std::wstring(L"\"") + target + L"\" --startup";
         RegSetValueExW(hKey, kAppName, 0, REG_SZ,
                        reinterpret_cast<const BYTE*>(quoted.c_str()),
                        static_cast<DWORD>((quoted.size() + 1) * sizeof(wchar_t)));
@@ -376,6 +386,12 @@ void SetStartupEnabled(bool enable) {
         RegDeleteValueW(hKey, kAppName);
     }
     RegCloseKey(hKey);
+}
+
+void SelfHealStartupPath() {
+    if (IsStartupEnabled()) {
+        SetStartupEnabled(true);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1037,6 +1053,13 @@ struct UpdateCheckResult {
     bool hasUpdate = false;
     std::wstring latestTag;
     std::wstring releaseUrl;
+    std::wstring downloadUrl;
+};
+
+struct UpdateDownloadResult {
+    bool success = false;
+    std::wstring tempExePath;
+    std::wstring targetTag;
 };
 
 std::array<int, 3> ParseVersionParts(const std::wstring& raw) {
@@ -1211,6 +1234,16 @@ void StartUpdateCheck(bool manual) {
                                         htmlUrlUtf8.find("/releases/") != std::string::npos) {
                                         result->releaseUrl = Utf8ToWide(htmlUrlUtf8);
                                     }
+
+                                    // Prefer direct SoundBalance.exe release asset URL
+                                    std::string dlUrl = ExtractJsonStringField(body, "browser_download_url");
+                                    if (dlUrl.rfind("https://github.com/", 0) == 0 &&
+                                        dlUrl.find("SoundBalance.exe") != std::string::npos) {
+                                        result->downloadUrl = Utf8ToWide(dlUrl);
+                                    } else {
+                                        result->downloadUrl = L"https://github.com/" + owner + L"/" + repo +
+                                                              L"/releases/download/" + result->latestTag + L"/SoundBalance.exe";
+                                    }
                                 }
                             } else if (statusCode == 404) {
                                 result->success = true;
@@ -1227,6 +1260,111 @@ void StartUpdateCheck(bool manual) {
 
         if (!IsWindow(hostHwnd) || !PostMessageW(hostHwnd, WM_UPDATE_CHECK_DONE, 0, reinterpret_cast<LPARAM>(result))) {
             delete result;
+        }
+    }).detach();
+}
+
+
+std::wstring GetTempUpdateExePath() {
+    wchar_t tmpDir[MAX_PATH] = {};
+    DWORD n = GetTempPathW(MAX_PATH, tmpDir);
+    if (n == 0 || n >= MAX_PATH) return L"SoundBalance_new.exe";
+    return std::wstring(tmpDir) + L"SoundBalance_new.exe";
+}
+
+bool DownloadFileViaWinHttp(const std::wstring& url, const std::wstring& destPath) {
+    URL_COMPONENTSW uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t hostBuf[256] = {};
+    wchar_t pathBuf[2048] = {};
+    uc.lpszHostName = hostBuf;
+    uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
+    uc.lpszUrlPath = pathBuf;
+    uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
+
+    HINTERNET hSession = WinHttpOpen(L"SoundBalance-Updater/1.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) {
+        hSession = WinHttpOpen(L"SoundBalance-Updater/1.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    if (!hSession) return false;
+    WinHttpSetTimeouts(hSession, 10000, 10000, 15000, 30000);
+
+    bool ok = false;
+    HINTERNET hConnect = WinHttpConnect(hSession, hostBuf, uc.nPort, 0);
+    if (hConnect) {
+        DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+        HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", pathBuf, nullptr,
+                                                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        if (hRequest) {
+            if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                WinHttpReceiveResponse(hRequest, nullptr)) {
+                DWORD statusCode = 0;
+                DWORD statusSize = sizeof(statusCode);
+                if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX) &&
+                    statusCode == 200) {
+                    std::ofstream ofs(destPath, std::ios::binary | std::ios::trunc);
+                    if (ofs.is_open()) {
+                        char buf[16384];
+                        DWORD avail = 0;
+                        size_t totalBytes = 0;
+                        bool mzOk = false;
+                        while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+                            DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(buf)));
+                            DWORD bytesRead = 0;
+                            if (!WinHttpReadData(hRequest, buf, toRead, &bytesRead) || bytesRead == 0) break;
+                            if (totalBytes == 0 && bytesRead >= 2 && buf[0] == 'M' && buf[1] == 'Z') {
+                                mzOk = true;
+                            }
+                            ofs.write(buf, bytesRead);
+                            totalBytes += bytesRead;
+                        }
+                        ofs.flush();
+                        ok = ofs.good() && mzOk && totalBytes > 50000;
+                    }
+                }
+            }
+            WinHttpCloseHandle(hRequest);
+        }
+        WinHttpCloseHandle(hConnect);
+    }
+    WinHttpCloseHandle(hSession);
+    if (!ok) DeleteFileW(destPath.c_str());
+    return ok;
+}
+
+void StartInAppUpdateDownload() {
+    if (!g_app.hostHwnd) return;
+    bool expected = false;
+    if (!g_app.updateDownloadInFlight.compare_exchange_strong(expected, true)) {
+        return;
+    }
+
+    std::wstring dlUrl;
+    std::wstring tag;
+    {
+        std::lock_guard<std::mutex> lock(g_app.stateMutex);
+        dlUrl = g_app.latestDownloadUrl;
+        tag = g_app.latestVersion;
+    }
+    if (dlUrl.empty()) {
+        g_app.updateDownloadInFlight.store(false);
+        OpenReleasesPage();
+        return;
+    }
+
+    ShowTrayBalloon(L"Updating Sound Balance", L"Downloading " + tag + L"...");
+    HWND hostHwnd = g_app.hostHwnd;
+    std::thread([hostHwnd, dlUrl, tag]() {
+        auto* res = new UpdateDownloadResult();
+        res->targetTag = tag;
+        res->tempExePath = GetTempUpdateExePath();
+        res->success = DownloadFileViaWinHttp(dlUrl, res->tempExePath);
+        if (!IsWindow(hostHwnd) || !PostMessageW(hostHwnd, WM_UPDATE_DOWNLOAD_DONE, 0, reinterpret_cast<LPARAM>(res))) {
+            delete res;
         }
     }).detach();
 }
@@ -2023,7 +2161,7 @@ void ShowTrayContextMenu() {
         SetStartupEnabled(!IsStartupEnabled());
     } else if (cmd == ID_MENU_UPDATE) {
         if (hasUpd) {
-            OpenReleasesPage();
+            StartInAppUpdateDownload();
         } else {
             StartUpdateCheck(true);
         }
@@ -2427,6 +2565,11 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+std::wstring GetSelfExePath();
+std::wstring GetParentDir(const std::wstring& path);
+bool CanWriteToDir(const std::wstring& dir);
+bool IsProcessElevated();
+
 LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_TRAYICON: {
@@ -2450,7 +2593,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     hasUpd = g_app.updateAvailable;
                 }
                 if (hasUpd) {
-                    OpenReleasesPage();
+                    StartInAppUpdateDownload();
                 }
                 return 0;
             }
@@ -2496,9 +2639,12 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     if (!res->releaseUrl.empty()) {
                         g_app.latestReleaseUrl = res->releaseUrl;
                     }
+                    if (!res->downloadUrl.empty()) {
+                        g_app.latestDownloadUrl = res->downloadUrl;
+                    }
                 }
                 UpdateTrayIcon();
-                std::wstring body = L"Version " + res->latestTag + L" is ready. Click here to download.";
+                std::wstring body = L"Version " + res->latestTag + L" is ready. Click here to update.";
                 ShowTrayBalloon(L"Sound Balance update available", body);
             } else if (res->manual) {
                 if (res->success) {
@@ -2507,6 +2653,33 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 } else {
                     ShowTrayBalloon(L"Update check failed", L"Couldn't reach GitHub right now. Try again later.");
                 }
+            }
+            return 0;
+        }
+
+        case WM_UPDATE_DOWNLOAD_DONE: {
+            std::unique_ptr<UpdateDownloadResult> res(reinterpret_cast<UpdateDownloadResult*>(lParam));
+            g_app.updateDownloadInFlight.store(false);
+            if (!res || !res->success) {
+                ShowTrayBalloon(L"Update download failed", L"Opening GitHub Releases page instead.");
+                OpenReleasesPage();
+                return 0;
+            }
+
+            std::wstring curExe = GetSelfExePath();
+            std::wstring curDir = GetParentDir(curExe);
+            bool needAdmin = !CanWriteToDir(curDir) && !IsProcessElevated();
+            std::wstring args = L"--apply-update \"" + curExe + L"\"";
+            HINSTANCE launched = ShellExecuteW(nullptr, needAdmin ? L"runas" : L"open",
+                                               res->tempExePath.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(launched) > 32) {
+                StopTestTone();
+                StopVizCapture();
+                SaveSettings();
+                PostQuitMessage(0);
+            } else {
+                DeleteFileW(res->tempExePath.c_str());
+                ShowTrayBalloon(L"Update canceled", L"Administrator permission is needed to update in Program Files.");
             }
             return 0;
         }
@@ -2533,7 +2706,858 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
 } // namespace
 
+
+// -----------------------------------------------------------------------------
+// Smart Self-Relocation, Registry Install Record & In-App Update Applier
+// -----------------------------------------------------------------------------
+std::wstring ToLowerBackslash(std::wstring s) {
+    for (auto& ch : s) {
+        if (ch == L'/') ch = L'\\';
+        else ch = static_cast<wchar_t>(towlower(ch));
+    }
+    while (s.size() > 3 && s.back() == L'\\') s.pop_back();
+    return s;
+}
+
+std::wstring GetParentDir(const std::wstring& path) {
+    size_t pos = path.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) return {};
+    return path.substr(0, pos);
+}
+
+std::wstring GetSelfExePath() {
+    wchar_t buf[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    return buf;
+}
+
+std::wstring GetDefaultInstallDir(bool allUsers) {
+    wchar_t* folder = nullptr;
+    std::wstring res;
+    KNOWNFOLDERID fid = allUsers ? FOLDERID_ProgramFiles : FOLDERID_LocalAppData;
+    if (SUCCEEDED(SHGetKnownFolderPath(fid, 0, nullptr, &folder)) && folder) {
+        res = std::wstring(folder) + (allUsers ? L"\\SoundBalance" : L"\\Programs\\SoundBalance");
+        CoTaskMemFree(folder);
+    } else {
+        res = allUsers ? L"C:\\Program Files\\SoundBalance" : L"C:\\SoundBalance";
+    }
+    return res;
+}
+
+std::wstring GetStartMenuShortcutPath(bool allUsers) {
+    wchar_t* folder = nullptr;
+    std::wstring res;
+    KNOWNFOLDERID fid = allUsers ? FOLDERID_CommonPrograms : FOLDERID_Programs;
+    if (SUCCEEDED(SHGetKnownFolderPath(fid, 0, nullptr, &folder)) && folder) {
+        res = std::wstring(folder) + L"\\SoundBalance.lnk";
+        CoTaskMemFree(folder);
+    }
+    return res;
+}
+
+bool FileExists(const std::wstring& path) {
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
+}
+
+bool CanWriteToDir(const std::wstring& dir) {
+    std::wstring testFile = dir + L"\\.__sb_write_test.tmp";
+    HANDLE h = CreateFileW(testFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        return true;
+    }
+    return false;
+}
+
+bool IsProcessElevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    TOKEN_ELEVATION elev{};
+    DWORD sz = sizeof(elev);
+    bool isElev = (GetTokenInformation(token, TokenElevation, &elev, sz, &sz) && elev.TokenIsElevated != 0);
+    CloseHandle(token);
+    return isElev;
+}
+
+bool ReadRegString(HKEY root, const wchar_t* subKey, const wchar_t* valName, std::wstring& out) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(root, subKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) return false;
+    DWORD type = 0, size = 0;
+    bool ok = false;
+    if (RegQueryValueExW(hKey, valName, nullptr, &type, nullptr, &size) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ) && size >= sizeof(wchar_t)) {
+        std::wstring buf(size / sizeof(wchar_t), L'\0');
+        if (RegQueryValueExW(hKey, valName, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &size) == ERROR_SUCCESS) {
+            while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
+            out = buf;
+            ok = !out.empty();
+        }
+    }
+    RegCloseKey(hKey);
+    return ok;
+}
+
+void WriteInstallRecord(const std::wstring& exePath, bool allUsers) {
+    HKEY root = allUsers ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(root, kAppRegPath, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        if (allUsers) {
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, kAppRegPath, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) return;
+        } else {
+            return;
+        }
+    }
+    auto setStr = [&](const wchar_t* name, const std::wstring& val) {
+        RegSetValueExW(hKey, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(val.c_str()),
+                       static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t)));
+    };
+    setStr(L"InstallPath", exePath);
+    setStr(L"InstallScope", allUsers ? L"all" : L"user");
+    setStr(L"Version", kAppVersion);
+    RegCloseKey(hKey);
+}
+
+bool ReadInstallRecord(std::wstring& outExePath, bool& outAllUsers, std::wstring& outVersion) {
+    std::wstring path, scope, ver;
+    if (ReadRegString(HKEY_LOCAL_MACHINE, kAppRegPath, L"InstallPath", path) && FileExists(path)) {
+        ReadRegString(HKEY_LOCAL_MACHINE, kAppRegPath, L"Version", ver);
+        outExePath = path;
+        outAllUsers = true;
+        outVersion = ver;
+        return true;
+    }
+    if (ReadRegString(HKEY_CURRENT_USER, kAppRegPath, L"InstallPath", path) && FileExists(path)) {
+        ReadRegString(HKEY_CURRENT_USER, kAppRegPath, L"InstallScope", scope);
+        ReadRegString(HKEY_CURRENT_USER, kAppRegPath, L"Version", ver);
+        outExePath = path;
+        outAllUsers = (scope == L"all");
+        outVersion = ver;
+        return true;
+    }
+    std::wstring pfExe = GetDefaultInstallDir(true) + L"\\SoundBalance.exe";
+    if (FileExists(pfExe)) {
+        outExePath = pfExe;
+        outAllUsers = true;
+        outVersion.clear();
+        return true;
+    }
+    std::wstring usrExe = GetDefaultInstallDir(false) + L"\\SoundBalance.exe";
+    if (FileExists(usrExe)) {
+        outExePath = usrExe;
+        outAllUsers = false;
+        outVersion.clear();
+        return true;
+    }
+    return false;
+}
+
+bool IsRunningFromInstalledLocation(bool& outAllUsers) {
+    std::wstring selfLow = ToLowerBackslash(GetSelfExePath());
+    std::wstring pfLow = ToLowerBackslash(GetDefaultInstallDir(true) + L"\\SoundBalance.exe");
+    if (selfLow == pfLow) {
+        outAllUsers = true;
+        return true;
+    }
+    std::wstring usrLow = ToLowerBackslash(GetDefaultInstallDir(false) + L"\\SoundBalance.exe");
+    if (selfLow == usrLow) {
+        outAllUsers = false;
+        return true;
+    }
+    std::wstring recPath, recVer;
+    bool recAll = false;
+    if (ReadInstallRecord(recPath, recAll, recVer) && selfLow == ToLowerBackslash(recPath)) {
+        outAllUsers = recAll;
+        return true;
+    }
+    return false;
+}
+
+bool IsUserProfilePath(const std::wstring& path) {
+    std::wstring low = ToLowerBackslash(path);
+    wchar_t* usersDir = nullptr;
+    std::wstring usersPrefix = L"c:\\users\\";
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_UserProfiles, 0, nullptr, &usersDir)) && usersDir) {
+        usersPrefix = ToLowerBackslash(usersDir);
+        CoTaskMemFree(usersDir);
+        if (!usersPrefix.empty() && usersPrefix.back() != L'\\') usersPrefix += L'\\';
+    }
+    if (low.rfind(usersPrefix, 0) == 0) {
+        std::wstring rest = low.substr(usersPrefix.size());
+        if (rest.rfind(L"public\\", 0) == 0 || rest == L"public") return false;
+        return true;
+    }
+    return false;
+}
+
+void CloseOtherSoundBalanceProcesses() {
+    DWORD myPid = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe{ sizeof(pe) };
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID != myPid && _wcsicmp(pe.szExeFile, L"SoundBalance.exe") == 0) {
+                HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+                if (hProc) {
+                    TerminateProcess(hProc, 0);
+                    WaitForSingleObject(hProc, 2500);
+                    CloseHandle(hProc);
+                }
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+}
+
+bool CreateShortcutFile(const std::wstring& lnkPath, const std::wstring& targetExe, const std::wstring& workDir) {
+    if (lnkPath.empty()) return false;
+    IShellLinkW* psl = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&psl))) || !psl) {
+        return false;
+    }
+    psl->SetPath(targetExe.c_str());
+    psl->SetWorkingDirectory(workDir.c_str());
+    psl->SetIconLocation(targetExe.c_str(), 0);
+    psl->SetDescription(L"Sound Balance");
+    IPersistFile* ppf = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&ppf))) && ppf) {
+        ok = SUCCEEDED(ppf->Save(lnkPath.c_str(), TRUE));
+        ppf->Release();
+    }
+    psl->Release();
+    return ok;
+}
+
+bool CopySelfToTarget(const std::wstring& targetExe, std::wstring& outErr) {
+    std::wstring targetDir = GetParentDir(targetExe);
+    int mkRes = SHCreateDirectoryExW(nullptr, targetDir.c_str(), nullptr);
+    if (mkRes != ERROR_SUCCESS && mkRes != ERROR_ALREADY_EXISTS && mkRes != ERROR_FILE_EXISTS) {
+        outErr = L"Could not create install folder.";
+        return false;
+    }
+    CloseOtherSoundBalanceProcesses();
+    std::wstring selfExe = GetSelfExePath();
+    if (_wcsicmp(selfExe.c_str(), targetExe.c_str()) != 0) {
+        bool copied = false;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            if (CopyFileW(selfExe.c_str(), targetExe.c_str(), FALSE)) {
+                copied = true;
+                break;
+            }
+            Sleep(250);
+        }
+        if (!copied) {
+            outErr = L"Could not overwrite SoundBalance.exe (file may be locked or require Admin).";
+            return false;
+        }
+    }
+    return true;
+}
+
+std::wstring BrowseForFolder(HWND owner, const std::wstring& initial) {
+    std::wstring result;
+    IFileDialog* pfd = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pfd))) && pfd) {
+        DWORD opts = 0;
+        pfd->GetOptions(&opts);
+        pfd->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        pfd->SetTitle(L"Choose Sound Balance Install Folder");
+        if (!initial.empty()) {
+            IShellItem* psi = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(), nullptr, IID_PPV_ARGS(&psi))) && psi) {
+                pfd->SetFolder(psi);
+                psi->Release();
+            }
+        }
+        if (SUCCEEDED(pfd->Show(owner))) {
+            IShellItem* psi = nullptr;
+            if (SUCCEEDED(pfd->GetResult(&psi)) && psi) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    result = path;
+                    CoTaskMemFree(path);
+                }
+                psi->Release();
+            }
+        }
+        pfd->Release();
+    }
+    return result;
+}
+
+// -----------------------------------------------------------------------------
+// First-Run Setup / Manual Update Dialog (Windows 11 Theme-Aware)
+// -----------------------------------------------------------------------------
+constexpr int SETUP_W = 440;
+constexpr int SETUP_H = 310;
+constexpr int UPDATE_DLG_H = 216;
+constexpr int ID_SETUP_EDIT = 3101;
+
+enum class SetupOutcome { Cancel, RunPortable, InstalledAndLaunched };
+
+struct SetupUiState {
+    HWND hwnd = nullptr;
+    HWND editHwnd = nullptr;
+    HFONT editFont = nullptr;
+    HBRUSH editBrush = nullptr;
+
+    bool updateExistingMode = false;
+    std::wstring existingExePath;
+    std::wstring existingVersion;
+    bool existingAllUsers = false;
+
+    bool allUsers = false;
+    bool createShortcut = true;
+    bool enableStartup = false;
+    bool pathInvalid = false;
+    std::wstring errorMsg;
+    SetupOutcome outcome = SetupOutcome::Cancel;
+};
+
+SetupUiState g_setup;
+
+struct SetupRects {
+    Gdiplus::RectF radioUser;
+    Gdiplus::RectF radioAll;
+    Gdiplus::RectF editBox;
+    Gdiplus::RectF browseBtn;
+    Gdiplus::RectF chkShortcut;
+    Gdiplus::RectF chkStartup;
+    Gdiplus::RectF portableBtn;
+    Gdiplus::RectF primaryBtn;
+};
+
+SetupRects GetSetupRects(HWND hwnd) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    float s = GetScaleForWindow(hwnd);
+    float w = static_cast<float>(rc.right - rc.left);
+    float h = static_cast<float>(rc.bottom - rc.top);
+    float pad = 20.0f * s;
+
+    SetupRects r;
+    r.radioUser   = { pad, 56.0f * s, (w - pad * 2.0f) * 0.48f, 26.0f * s };
+    r.radioAll    = { pad + (w - pad * 2.0f) * 0.50f, 56.0f * s, (w - pad * 2.0f) * 0.50f, 26.0f * s };
+    r.browseBtn   = { w - pad - 76.0f * s, 112.0f * s, 76.0f * s, 32.0f * s };
+    r.editBox     = { pad, 112.0f * s, w - pad * 2.0f - 84.0f * s, 32.0f * s };
+    r.chkShortcut = { pad, 174.0f * s, w - pad * 2.0f, 24.0f * s };
+    r.chkStartup  = { pad, 204.0f * s, w - pad * 2.0f, 24.0f * s };
+    r.primaryBtn  = { w - pad - 104.0f * s, h - 18.0f * s - 32.0f * s, 104.0f * s, 32.0f * s };
+    r.portableBtn = { r.primaryBtn.X - 114.0f * s, r.primaryBtn.Y, 106.0f * s, 32.0f * s };
+    return r;
+}
+
+bool PtInGdiRect(const Gdiplus::RectF& r, int x, int y) {
+    return (x >= r.X && x <= r.X + r.Width && y >= r.Y && y <= r.Y + r.Height);
+}
+
+std::wstring GetSetupEditText() {
+    if (!g_setup.editHwnd) return {};
+    int len = GetWindowTextLengthW(g_setup.editHwnd);
+    std::wstring s(len, L'\0');
+    if (len > 0) GetWindowTextW(g_setup.editHwnd, s.data(), len + 1);
+    while (s.size() > 3 && (s.back() == L' ' || s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+    return s;
+}
+
+void ValidateSetupPath() {
+    g_setup.pathInvalid = false;
+    g_setup.errorMsg.clear();
+    if (g_setup.updateExistingMode) return;
+    std::wstring p = GetSetupEditText();
+    if (p.empty()) {
+        g_setup.pathInvalid = true;
+        g_setup.errorMsg = L"Please choose an install folder.";
+        return;
+    }
+    if (g_setup.allUsers && IsUserProfilePath(p)) {
+        g_setup.pathInvalid = true;
+        g_setup.errorMsg = L"For All Users, pick a folder outside C:\\Users\\<Username>\\";
+    }
+}
+
+void DrawCheckbox(Gdiplus::Graphics& g, const Gdiplus::RectF& r, bool checked, const wchar_t* label,
+                  float s, const Gdiplus::Color& cCard, const Gdiplus::Color& cBorder,
+                  const Gdiplus::Color& cActFill, const Gdiplus::Color& cAmber, const Gdiplus::Color& cText) {
+    float boxSz = 16.0f * s;
+    float boxY = r.Y + (r.Height - boxSz) * 0.5f;
+    Gdiplus::GraphicsPath p;
+    AddRoundedRect(p, r.X, boxY, boxSz, boxSz, 4.0f * s);
+    Gdiplus::SolidBrush fill(checked ? cActFill : cCard);
+    g.FillPath(&fill, &p);
+    Gdiplus::Pen border(checked ? cAmber : cBorder, 1.2f);
+    g.DrawPath(&border, &p);
+    if (checked) {
+        Gdiplus::Pen tick(cAmber, 1.8f * s);
+        tick.SetStartCap(Gdiplus::LineCapRound);
+        tick.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawLine(&tick, r.X + 3.8f * s, boxY + 8.5f * s, r.X + 6.8f * s, boxY + 11.5f * s);
+        g.DrawLine(&tick, r.X + 6.8f * s, boxY + 11.5f * s, r.X + 12.2f * s, boxY + 4.8f * s);
+    }
+    Gdiplus::FontFamily fam(L"Segoe UI");
+    Gdiplus::Font f(&fam, 12.0f * s, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::SolidBrush tb(cText);
+    Gdiplus::StringFormat fmt;
+    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    g.DrawString(label, -1, &f, Gdiplus::RectF(r.X + 24.0f * s, r.Y, r.Width - 24.0f * s, r.Height), &fmt, &tb);
+}
+
+void DrawRadio(Gdiplus::Graphics& g, const Gdiplus::RectF& r, bool selected, const wchar_t* label,
+               float s, const Gdiplus::Color& cCard, const Gdiplus::Color& cBorder,
+               const Gdiplus::Color& cAmber, const Gdiplus::Color& cText) {
+    float sz = 16.0f * s;
+    float y = r.Y + (r.Height - sz) * 0.5f;
+    Gdiplus::SolidBrush fill(cCard);
+    g.FillEllipse(&fill, r.X, y, sz, sz);
+    Gdiplus::Pen border(selected ? cAmber : cBorder, 1.5f);
+    g.DrawEllipse(&border, r.X, y, sz, sz);
+    if (selected) {
+        float dot = 7.0f * s;
+        Gdiplus::SolidBrush dotBr(cAmber);
+        g.FillEllipse(&dotBr, r.X + (sz - dot) * 0.5f, y + (sz - dot) * 0.5f, dot, dot);
+    }
+    Gdiplus::FontFamily fam(L"Segoe UI");
+    Gdiplus::Font f(&fam, 12.0f * s, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::SolidBrush tb(cText);
+    Gdiplus::StringFormat fmt;
+    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    g.DrawString(label, -1, &f, Gdiplus::RectF(r.X + 23.0f * s, r.Y, r.Width - 23.0f * s, r.Height), &fmt, &tb);
+}
+
+void PaintSetupWindow(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ oldBmp = SelectObject(memDC, memBmp);
+
+    {
+        Gdiplus::Graphics g(memDC);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        float s = GetScaleForWindow(hwnd);
+        bool light = IsLightTheme();
+
+        Gdiplus::Color cBg      = light ? Gdiplus::Color(255, 246, 244, 240) : Gdiplus::Color(255, 28, 27, 25);
+        Gdiplus::Color cCard    = light ? Gdiplus::Color(255, 255, 255, 255) : Gdiplus::Color(255, 38, 36, 33);
+        Gdiplus::Color cBorder  = light ? Gdiplus::Color(255, 212, 207, 197) : Gdiplus::Color(255, 62, 58, 52);
+        Gdiplus::Color cTitle   = light ? Gdiplus::Color(255, 28, 27, 25)    : Gdiplus::Color(255, 242, 240, 236);
+        Gdiplus::Color cSub     = light ? Gdiplus::Color(255, 92, 88, 82)    : Gdiplus::Color(255, 180, 176, 168);
+        Gdiplus::Color cAmber   = light ? Gdiplus::Color(255, 200, 138, 11)  : Gdiplus::Color(255, 230, 171, 36);
+        Gdiplus::Color cActFill = light ? Gdiplus::Color(255, 245, 230, 196) : Gdiplus::Color(255, 102, 74, 23);
+        Gdiplus::Color cActTxt  = light ? Gdiplus::Color(255, 138, 92, 0)    : Gdiplus::Color(255, 245, 200, 82);
+
+        Gdiplus::SolidBrush bg(cBg);
+        g.FillRectangle(&bg, 0, 0, w, h);
+        Gdiplus::Pen border(cBorder, 1.0f);
+        g.DrawRectangle(&border, 0.5f, 0.5f, static_cast<float>(w) - 1.0f, static_cast<float>(h) - 1.0f);
+
+        float pad = 20.0f * s;
+        DrawHeadphoneGlyph(g, pad + 9.0f * s, 26.0f * s, 18.0f * s, cAmber, 0.0f, 0.0f, false, s);
+
+        Gdiplus::FontFamily fam(L"Segoe UI");
+        Gdiplus::Font titleFont(&fam, 15.0f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font lblFont(&fam, 11.5f * s, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::SolidBrush titleBr(cTitle);
+        Gdiplus::SolidBrush subBr(cSub);
+        Gdiplus::SolidBrush cardBr(cCard);
+        Gdiplus::StringFormat cfmt;
+        cfmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+        cfmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+        SetupRects r = GetSetupRects(hwnd);
+
+        if (g_setup.updateExistingMode) {
+            std::wstring title = L"Update Sound Balance";
+            if (!g_setup.existingVersion.empty()) {
+                title += L" (v" + g_setup.existingVersion + L" \u2192 v" + kAppVersion + L")";
+            }
+            g.DrawString(title.c_str(), -1, &titleFont,
+                         Gdiplus::RectF(pad + 28.0f * s, 16.0f * s, static_cast<float>(w) - pad * 2.0f - 28.0f * s, 24.0f * s),
+                         nullptr, &titleBr);
+
+            Gdiplus::Font bodyFont(&fam, 12.0f * s, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            std::wstring body = L"An existing installation was found at:\n" + g_setup.existingExePath +
+                                L"\n\nReplace it with this version? (Your Downloads file won't be deleted.)";
+            g.DrawString(body.c_str(), -1, &bodyFont,
+                         Gdiplus::RectF(pad, 54.0f * s, static_cast<float>(w) - pad * 2.0f, 88.0f * s), nullptr, &subBr);
+
+            if (!g_setup.errorMsg.empty()) {
+                Gdiplus::SolidBrush errBr(Gdiplus::Color(255, 228, 108, 96));
+                g.DrawString(g_setup.errorMsg.c_str(), -1, &lblFont,
+                             Gdiplus::RectF(pad, 134.0f * s, static_cast<float>(w) - pad * 2.0f, 22.0f * s), nullptr, &errBr);
+            }
+        } else {
+            std::wstring title = std::wstring(L"Set up Sound Balance v") + kAppVersion;
+            g.DrawString(title.c_str(), -1, &titleFont,
+                         Gdiplus::RectF(pad + 28.0f * s, 16.0f * s, static_cast<float>(w) - pad * 2.0f - 28.0f * s, 24.0f * s),
+                         nullptr, &titleBr);
+
+            DrawRadio(g, r.radioUser, !g_setup.allUsers, L"Current user only", s, cCard, cBorder, cAmber, cTitle);
+            DrawRadio(g, r.radioAll, g_setup.allUsers, L"All users on this PC", s, cCard, cBorder, cAmber, cTitle);
+
+            g.DrawString(L"Install folder", -1, &lblFont, Gdiplus::RectF(pad, 92.0f * s, 200.0f * s, 16.0f * s), nullptr, &subBr);
+
+            Gdiplus::GraphicsPath editPath;
+            AddRoundedRect(editPath, r.editBox.X, r.editBox.Y, r.editBox.Width, r.editBox.Height, 6.0f * s);
+            g.FillPath(&cardBr, &editPath);
+            Gdiplus::Pen editBorder(g_setup.pathInvalid ? Gdiplus::Color(255, 224, 92, 82) : cBorder, 1.0f);
+            g.DrawPath(&editBorder, &editPath);
+
+            Gdiplus::GraphicsPath brwPath;
+            AddRoundedRect(brwPath, r.browseBtn.X, r.browseBtn.Y, r.browseBtn.Width, r.browseBtn.Height, 6.0f * s);
+            g.FillPath(&cardBr, &brwPath);
+            g.DrawPath(&border, &brwPath);
+            g.DrawString(L"Browse...", -1, &lblFont, r.browseBtn, &cfmt, &titleBr);
+
+            if (g_setup.pathInvalid && !g_setup.errorMsg.empty()) {
+                Gdiplus::SolidBrush errBr(Gdiplus::Color(255, 228, 108, 96));
+                g.DrawString(g_setup.errorMsg.c_str(), -1, &lblFont,
+                             Gdiplus::RectF(pad, 149.0f * s, static_cast<float>(w) - pad * 2.0f, 20.0f * s), nullptr, &errBr);
+            }
+
+            DrawCheckbox(g, r.chkShortcut, g_setup.createShortcut, L"Create Start Menu shortcut", s, cCard, cBorder, cActFill, cAmber, cTitle);
+            DrawCheckbox(g, r.chkStartup, g_setup.enableStartup, L"Start with Windows (my account)", s, cCard, cBorder, cActFill, cAmber, cTitle);
+        }
+
+        // Buttons: Run Portable + Install / Update
+        Gdiplus::GraphicsPath portPath;
+        AddRoundedRect(portPath, r.portableBtn.X, r.portableBtn.Y, r.portableBtn.Width, r.portableBtn.Height, r.portableBtn.Height * 0.5f);
+        g.FillPath(&cardBr, &portPath);
+        g.DrawPath(&border, &portPath);
+        g.DrawString(L"Run Portable", -1, &lblFont, r.portableBtn, &cfmt, &subBr);
+
+        Gdiplus::GraphicsPath primPath;
+        AddRoundedRect(primPath, r.primaryBtn.X, r.primaryBtn.Y, r.primaryBtn.Width, r.primaryBtn.Height, r.primaryBtn.Height * 0.5f);
+        Gdiplus::SolidBrush primFill(g_setup.pathInvalid ? cCard : cActFill);
+        g.FillPath(&primFill, &primPath);
+        Gdiplus::Pen primBorder(g_setup.pathInvalid ? cBorder : cAmber, 1.0f);
+        g.DrawPath(&primBorder, &primPath);
+        Gdiplus::Font btnFont(&fam, 12.0f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::SolidBrush primTxt(g_setup.pathInvalid ? cSub : cActTxt);
+        g.DrawString(g_setup.updateExistingMode ? L"Update" : L"Install", -1, &btnFont, r.primaryBtn, &cfmt, &primTxt);
+    }
+
+    BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+    SelectObject(memDC, oldBmp);
+    DeleteObject(memBmp);
+    DeleteDC(memDC);
+    EndPaint(hwnd, &ps);
+}
+
+void FinishInstallAndLaunch(const std::wstring& targetExe, bool allUsers, bool createShortcut, bool enableStartup, bool isUpdate) {
+    WriteInstallRecord(targetExe, allUsers);
+    if (createShortcut) {
+        CreateShortcutFile(GetStartMenuShortcutPath(allUsers), targetExe, GetParentDir(targetExe));
+    }
+    if (enableStartup || IsStartupEnabled()) {
+        SetStartupEnabled(true, targetExe);
+    }
+    ShellExecuteW(nullptr, L"open", targetExe.c_str(), isUpdate ? L"--updated" : nullptr, GetParentDir(targetExe).c_str(), SW_SHOWNORMAL);
+}
+
+LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE:
+            if (!g_setup.updateExistingMode) {
+                float s = GetScaleForWindow(hwnd);
+                g_setup.editFont = CreateFontW(-static_cast<int>(std::lround(13 * s)), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+                g_setup.editHwnd = CreateWindowExW(0, L"EDIT", GetDefaultInstallDir(false).c_str(),
+                                                   WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_READONLY,
+                                                   0, 0, 100, 20, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_SETUP_EDIT)),
+                                                   g_app.hInst, nullptr);
+                SendMessageW(g_setup.editHwnd, WM_SETFONT, reinterpret_cast<WPARAM>(g_setup.editFont), TRUE);
+            }
+            return 0;
+
+        case WM_SIZE:
+            if (g_setup.editHwnd) {
+                float s = GetScaleForWindow(hwnd);
+                SetupRects r = GetSetupRects(hwnd);
+                int px = static_cast<int>(std::lround(8 * s));
+                int py = static_cast<int>(std::lround(7 * s));
+                SetWindowPos(g_setup.editHwnd, nullptr,
+                             static_cast<int>(std::lround(r.editBox.X)) + px,
+                             static_cast<int>(std::lround(r.editBox.Y)) + py,
+                             static_cast<int>(std::lround(r.editBox.Width)) - px * 2,
+                             static_cast<int>(std::lround(r.editBox.Height)) - py * 2,
+                             SWP_NOZORDER | SWP_SHOWWINDOW);
+            }
+            return 0;
+
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            bool light = IsLightTheme();
+            SetTextColor(hdc, light ? RGB(28, 27, 25) : RGB(242, 240, 236));
+            SetBkColor(hdc, light ? RGB(255, 255, 255) : RGB(38, 36, 33));
+            if (g_setup.editBrush) DeleteObject(g_setup.editBrush);
+            g_setup.editBrush = CreateSolidBrush(light ? RGB(255, 255, 255) : RGB(38, 36, 33));
+            return reinterpret_cast<LRESULT>(g_setup.editBrush);
+        }
+
+        case WM_PAINT:
+            PaintSetupWindow(hwnd);
+            return 0;
+
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                SetupRects r = GetSetupRects(hwnd);
+                bool hand = PtInGdiRect(r.portableBtn, pt.x, pt.y) || PtInGdiRect(r.primaryBtn, pt.x, pt.y);
+                if (!g_setup.updateExistingMode) {
+                    hand = hand || PtInGdiRect(r.radioUser, pt.x, pt.y) || PtInGdiRect(r.radioAll, pt.x, pt.y) ||
+                           PtInGdiRect(r.browseBtn, pt.x, pt.y) || PtInGdiRect(r.chkShortcut, pt.x, pt.y) ||
+                           PtInGdiRect(r.chkStartup, pt.x, pt.y);
+                }
+                SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+
+        case WM_LBUTTONDOWN: {
+            int mx = GET_X_LPARAM(lParam);
+            int my = GET_Y_LPARAM(lParam);
+            SetupRects r = GetSetupRects(hwnd);
+
+            if (PtInGdiRect(r.portableBtn, mx, my)) {
+                g_setup.outcome = SetupOutcome::RunPortable;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+
+            if (!g_setup.updateExistingMode) {
+                if (PtInGdiRect(r.radioUser, mx, my) && g_setup.allUsers) {
+                    g_setup.allUsers = false;
+                    SetWindowTextW(g_setup.editHwnd, GetDefaultInstallDir(false).c_str());
+                    ValidateSetupPath();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (PtInGdiRect(r.radioAll, mx, my) && !g_setup.allUsers) {
+                    g_setup.allUsers = true;
+                    SetWindowTextW(g_setup.editHwnd, GetDefaultInstallDir(true).c_str());
+                    ValidateSetupPath();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (PtInGdiRect(r.browseBtn, mx, my)) {
+                    std::wstring chosen = BrowseForFolder(hwnd, GetSetupEditText());
+                    if (!chosen.empty()) {
+                        SetWindowTextW(g_setup.editHwnd, chosen.c_str());
+                        ValidateSetupPath();
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+                if (PtInGdiRect(r.chkShortcut, mx, my)) {
+                    g_setup.createShortcut = !g_setup.createShortcut;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (PtInGdiRect(r.chkStartup, mx, my)) {
+                    g_setup.enableStartup = !g_setup.enableStartup;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
+
+            if (PtInGdiRect(r.primaryBtn, mx, my) && !g_setup.pathInvalid) {
+                std::wstring targetExe = g_setup.updateExistingMode
+                    ? g_setup.existingExePath
+                    : (GetSetupEditText() + L"\\SoundBalance.exe");
+                bool allUsers = g_setup.updateExistingMode ? g_setup.existingAllUsers : g_setup.allUsers;
+                bool mkShortcut = g_setup.updateExistingMode ? false : g_setup.createShortcut;
+                bool mkStartup = g_setup.updateExistingMode ? false : g_setup.enableStartup;
+
+                if ((allUsers || !CanWriteToDir(GetParentDir(targetExe))) && !IsProcessElevated()) {
+                    std::wstring selfExe = GetSelfExePath();
+                    std::wstring args = g_setup.updateExistingMode
+                        ? (L"--apply-update \"" + targetExe + L"\"")
+                        : (L"--install-elevated \"" + targetExe + L"\" " +
+                           (mkShortcut ? L"1 " : L"0 ") + (mkStartup ? L"1" : L"0"));
+                    HINSTANCE res = ShellExecuteW(hwnd, L"runas", selfExe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
+                    if (reinterpret_cast<INT_PTR>(res) > 32) {
+                        g_setup.outcome = SetupOutcome::InstalledAndLaunched;
+                        DestroyWindow(hwnd);
+                    }
+                    return 0;
+                }
+
+                std::wstring err;
+                if (CopySelfToTarget(targetExe, err)) {
+                    FinishInstallAndLaunch(targetExe, allUsers, mkShortcut, mkStartup, g_setup.updateExistingMode);
+                    g_setup.outcome = SetupOutcome::InstalledAndLaunched;
+                    DestroyWindow(hwnd);
+                } else {
+                    g_setup.errorMsg = err;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            float s = GetScaleForWindow(hwnd);
+            if (my < static_cast<int>(std::lround(46 * s))) {
+                ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            }
+            return 0;
+        }
+
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) {
+                g_setup.outcome = SetupOutcome::Cancel;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+
+        case WM_DESTROY:
+            if (g_setup.editFont) { DeleteObject(g_setup.editFont); g_setup.editFont = nullptr; }
+            if (g_setup.editBrush) { DeleteObject(g_setup.editBrush); g_setup.editBrush = nullptr; }
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+SetupOutcome RunSetupOrUpdateDialog(HINSTANCE hInstance, bool updateExisting, const std::wstring& existingExe, bool existingAll, const std::wstring& existingVer) {
+    g_setup = SetupUiState{};
+    g_setup.updateExistingMode = updateExisting;
+    g_setup.existingExePath = existingExe;
+    g_setup.existingAllUsers = existingAll;
+    g_setup.existingVersion = existingVer;
+
+    WNDCLASSEXW swc{};
+    swc.cbSize = sizeof(swc);
+    swc.lpfnWndProc = SetupWndProc;
+    swc.hInstance = hInstance;
+    swc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
+    swc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    swc.lpszClassName = kSetupClass;
+    RegisterClassExW(&swc);
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    GetMonitorInfoW(hMon, &mi);
+
+    int baseH = updateExisting ? UPDATE_DLG_H : SETUP_H;
+    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kSetupClass, L"Sound Balance Setup", WS_POPUP,
+                                mi.rcWork.left, mi.rcWork.top, SETUP_W, baseH, nullptr, nullptr, hInstance, nullptr);
+    float s = GetScaleForWindow(hwnd);
+    int w = static_cast<int>(std::lround(SETUP_W * s));
+    int h = static_cast<int>(std::lround(baseH * s));
+    int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - w) / 2;
+    int y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2;
+
+    DWORD cornerPref = DWMWCP_ROUND;
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
+    ApplyDwmThemeToWindow(hwnd);
+    SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    SetForegroundWindow(hwnd);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return g_setup.outcome;
+}
+
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    Gdiplus::GdiplusStartupInput gdiInput;
+    Gdiplus::GdiplusStartup(&g_app.gdiplusToken, &gdiInput, nullptr);
+    g_app.hInst = hInstance;
+
+    std::wstring cmdLine = lpCmdLine ? std::wstring(lpCmdLine) : std::wstring();
+    bool isAutoStart = (cmdLine.find(L"--startup") != std::wstring::npos);
+    bool isUpdatedLaunch = (cmdLine.find(L"--updated") != std::wstring::npos);
+    bool isPortableFlag = (cmdLine.find(L"--portable") != std::wstring::npos);
+
+    // 1. Handle --apply-update "<targetExe>" (in-app updater or elevated manual update)
+    if (cmdLine.find(L"--apply-update") != std::wstring::npos) {
+        size_t q1 = cmdLine.find(L'"');
+        size_t q2 = (q1 != std::wstring::npos) ? cmdLine.find(L'"', q1 + 1) : std::wstring::npos;
+        if (q1 != std::wstring::npos && q2 != std::wstring::npos) {
+            std::wstring targetExe = cmdLine.substr(q1 + 1, q2 - q1 - 1);
+            std::wstring err;
+            if (CopySelfToTarget(targetExe, err)) {
+                bool isAll = (ToLowerBackslash(targetExe).find(L"\\program files") != std::wstring::npos);
+                WriteInstallRecord(targetExe, isAll);
+                if (IsStartupEnabled()) SetStartupEnabled(true, targetExe);
+                ShellExecuteW(nullptr, L"open", targetExe.c_str(), L"--updated", GetParentDir(targetExe).c_str(), SW_SHOWNORMAL);
+            }
+        }
+        Gdiplus::GdiplusShutdown(g_app.gdiplusToken);
+        CoUninitialize();
+        return 0;
+    }
+
+    // 2. Handle --install-elevated "<targetExe>" <shortcut01> <startup01>
+    if (cmdLine.find(L"--install-elevated") != std::wstring::npos) {
+        size_t q1 = cmdLine.find(L'"');
+        size_t q2 = (q1 != std::wstring::npos) ? cmdLine.find(L'"', q1 + 1) : std::wstring::npos;
+        if (q1 != std::wstring::npos && q2 != std::wstring::npos) {
+            std::wstring targetExe = cmdLine.substr(q1 + 1, q2 - q1 - 1);
+            std::wstring rest = cmdLine.substr(q2 + 1);
+            bool mkShortcut = (rest.find(L"1") != std::wstring::npos);
+            size_t firstFlag = rest.find_first_of(L"01");
+            size_t secondFlag = (firstFlag != std::wstring::npos) ? rest.find_first_of(L"01", firstFlag + 1) : std::wstring::npos;
+            if (firstFlag != std::wstring::npos) mkShortcut = (rest[firstFlag] == L'1');
+            bool mkStartup = (secondFlag != std::wstring::npos && rest[secondFlag] == L'1');
+            std::wstring err;
+            if (CopySelfToTarget(targetExe, err)) {
+                FinishInstallAndLaunch(targetExe, true, mkShortcut, mkStartup, false);
+            }
+        }
+        Gdiplus::GdiplusShutdown(g_app.gdiplusToken);
+        CoUninitialize();
+        return 0;
+    }
+
+    // 3. Smart Self-Relocation: if launched manually outside an install folder (e.g. Downloads),
+    //    offer 1-click Update (if already installed) or First-Run Setup (or Run Portable).
+    bool runningAllUsers = false;
+    bool alreadyInstalled = IsRunningFromInstalledLocation(runningAllUsers);
+    if (!alreadyInstalled && !isAutoStart && !isUpdatedLaunch && !isPortableFlag) {
+        std::wstring exExe, exVer;
+        bool exAll = false;
+        bool hasExisting = ReadInstallRecord(exExe, exAll, exVer);
+        SetupOutcome out = RunSetupOrUpdateDialog(hInstance, hasExisting, exExe, exAll, exVer);
+        if (out != SetupOutcome::RunPortable) {
+            Gdiplus::GdiplusShutdown(g_app.gdiplusToken);
+            CoUninitialize();
+            return 0;
+        }
+    } else if (alreadyInstalled) {
+        // Ensure Registry InstallPath & Version stay up to date
+        WriteInstallRecord(GetSelfExePath(), runningAllUsers);
+    }
+
+    // 4. Clean up temp update file after relaunching with --updated
+    if (isUpdatedLaunch) {
+        std::wstring tmpUpd = GetTempUpdateExePath();
+        if (_wcsicmp(tmpUpd.c_str(), GetSelfExePath().c_str()) != 0) {
+            DeleteFileW(tmpUpd.c_str());
+        }
+    }
+
     HANDLE singleMutex = CreateMutexW(nullptr, TRUE, L"Local\\SoundBalance_SingleInstance_Mutex");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(kHostClass, kAppName);
@@ -2544,13 +3568,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         return 0;
     }
 
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-
-    Gdiplus::GdiplusStartupInput gdiInput;
-    Gdiplus::GdiplusStartup(&g_app.gdiplusToken, &gdiInput, nullptr);
-
-    g_app.hInst = hInstance;
+    SelfHealStartupPath();
     LoadSettings();
 
     HICON appIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
@@ -2643,8 +3661,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
 
     StartUpdateCheck(false);
 
-    bool isAutoStart = (lpCmdLine && wcsstr(lpCmdLine, L"--startup") != nullptr);
-    if (!isAutoStart) {
+    if (isUpdatedLaunch) {
+        ShowTrayBalloon(L"Sound Balance updated", std::wstring(L"Now running v") + kAppVersion + L".");
+    } else if (!isAutoStart) {
         ShowNoticePopup();
     }
 
