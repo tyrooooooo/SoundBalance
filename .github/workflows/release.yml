@@ -30,6 +30,7 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: Build SoundBalance.exe
+        shell: cmd
         run: build.bat
 
       - name: Create GitHub Release
