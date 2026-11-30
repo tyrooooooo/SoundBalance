@@ -2565,148 +2565,6 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-std::wstring GetSelfExePath();
-std::wstring GetParentDir(const std::wstring& path);
-bool CanWriteToDir(const std::wstring& dir);
-bool IsProcessElevated();
-
-LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-        case WM_TRAYICON: {
-            UINT ev = LOWORD(lParam);
-            if (ev == NIN_SELECT || ev == NIN_KEYSELECT) {
-                if (IsWindowVisible(g_app.flyoutHwnd) && !g_app.flyClosing) {
-                    HideFlyout();
-                } else if (GetTickCount64() - g_app.lastHideTick > ACTIVATE_GUARD_MS) {
-                    ShowFlyoutAtTray();
-                }
-                return 0;
-            }
-            if (ev == WM_CONTEXTMENU) {
-                ShowTrayContextMenu();
-                return 0;
-            }
-            if (ev == NIN_BALLOONUSERCLICK) {
-                bool hasUpd = false;
-                {
-                    std::lock_guard<std::mutex> lock(g_app.stateMutex);
-                    hasUpd = g_app.updateAvailable;
-                }
-                if (hasUpd) {
-                    StartInAppUpdateDownload();
-                }
-                return 0;
-            }
-            break;
-        }
-
-        case WM_AUDIO_DEVICE_CHANGED:
-            StopTestTone();
-            StopVizCapture();
-            SyncActiveDeviceAndApplySaved();
-            if (g_app.flyoutHwnd && IsWindowVisible(g_app.flyoutHwnd)) {
-                StartVizCapture();
-                InvalidateRect(g_app.flyoutHwnd, nullptr, FALSE);
-            }
-            return 0;
-
-        case WM_AUDIO_SESSION_CREATED:
-            ApplyBalanceToAllSessions(GetEffectiveBalance());
-            return 0;
-
-        case WM_SETTINGCHANGE:
-            ApplyDwmThemeToWindow(g_app.flyoutHwnd);
-            ApplyDwmThemeToWindow(g_app.tipHwnd);
-            ApplyDwmThemeToWindow(g_app.noticeHwnd);
-            if (g_app.flyoutHwnd && IsWindowVisible(g_app.flyoutHwnd)) InvalidateRect(g_app.flyoutHwnd, nullptr, FALSE);
-            if (g_app.noticeHwnd && IsWindowVisible(g_app.noticeHwnd)) InvalidateRect(g_app.noticeHwnd, nullptr, FALSE);
-            return 0;
-
-        case WM_SHOW_EXISTING_FLYOUT:
-            ShowFlyoutAtTray();
-            return 0;
-
-        case WM_UPDATE_CHECK_DONE: {
-            std::unique_ptr<UpdateCheckResult> res(reinterpret_cast<UpdateCheckResult*>(lParam));
-            g_app.updateCheckInFlight.store(false);
-            if (!res) return 0;
-
-            if (res->success && res->hasUpdate) {
-                {
-                    std::lock_guard<std::mutex> lock(g_app.stateMutex);
-                    g_app.updateAvailable = true;
-                    g_app.latestVersion = res->latestTag;
-                    if (!res->releaseUrl.empty()) {
-                        g_app.latestReleaseUrl = res->releaseUrl;
-                    }
-                    if (!res->downloadUrl.empty()) {
-                        g_app.latestDownloadUrl = res->downloadUrl;
-                    }
-                }
-                UpdateTrayIcon();
-                std::wstring body = L"Version " + res->latestTag + L" is ready. Click here to update.";
-                ShowTrayBalloon(L"Sound Balance update available", body);
-            } else if (res->manual) {
-                if (res->success) {
-                    std::wstring body = std::wstring(L"You're running the latest version (v") + kAppVersion + L").";
-                    ShowTrayBalloon(L"Sound Balance is up to date", body);
-                } else {
-                    ShowTrayBalloon(L"Update check failed", L"Couldn't reach GitHub right now. Try again later.");
-                }
-            }
-            return 0;
-        }
-
-        case WM_UPDATE_DOWNLOAD_DONE: {
-            std::unique_ptr<UpdateDownloadResult> res(reinterpret_cast<UpdateDownloadResult*>(lParam));
-            g_app.updateDownloadInFlight.store(false);
-            if (!res || !res->success) {
-                ShowTrayBalloon(L"Update download failed", L"Opening GitHub Releases page instead.");
-                OpenReleasesPage();
-                return 0;
-            }
-
-            std::wstring curExe = GetSelfExePath();
-            std::wstring curDir = GetParentDir(curExe);
-            bool needAdmin = !CanWriteToDir(curDir) && !IsProcessElevated();
-            std::wstring args = L"--apply-update \"" + curExe + L"\"";
-            HINSTANCE launched = ShellExecuteW(nullptr, needAdmin ? L"runas" : L"open",
-                                               res->tempExePath.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
-            if (reinterpret_cast<INT_PTR>(launched) > 32) {
-                StopTestTone();
-                StopVizCapture();
-                SaveSettings();
-                PostQuitMessage(0);
-            } else {
-                DeleteFileW(res->tempExePath.c_str());
-                ShowTrayBalloon(L"Update canceled", L"Administrator permission is needed to update in Program Files.");
-            }
-            return 0;
-        }
-
-        case WM_QUERYENDSESSION:
-        case WM_ENDSESSION:
-            StopTestTone();
-            StopVizCapture();
-            SaveSettings();
-            ApplyBalanceToAllSessions(0);
-            return TRUE;
-
-        case WM_CLOSE:
-        case WM_DESTROY:
-            StopTestTone();
-            StopVizCapture();
-            SaveSettings();
-            ApplyBalanceToAllSessions(0);
-            PostQuitMessage(0);
-            return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
-} // namespace
-
-
 // -----------------------------------------------------------------------------
 // Smart Self-Relocation, Registry Install Record & In-App Update Applier
 // -----------------------------------------------------------------------------
@@ -3476,6 +3334,144 @@ SetupOutcome RunSetupOrUpdateDialog(HINSTANCE hInstance, bool updateExisting, co
     }
     return g_setup.outcome;
 }
+
+
+LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_TRAYICON: {
+            UINT ev = LOWORD(lParam);
+            if (ev == NIN_SELECT || ev == NIN_KEYSELECT) {
+                if (IsWindowVisible(g_app.flyoutHwnd) && !g_app.flyClosing) {
+                    HideFlyout();
+                } else if (GetTickCount64() - g_app.lastHideTick > ACTIVATE_GUARD_MS) {
+                    ShowFlyoutAtTray();
+                }
+                return 0;
+            }
+            if (ev == WM_CONTEXTMENU) {
+                ShowTrayContextMenu();
+                return 0;
+            }
+            if (ev == NIN_BALLOONUSERCLICK) {
+                bool hasUpd = false;
+                {
+                    std::lock_guard<std::mutex> lock(g_app.stateMutex);
+                    hasUpd = g_app.updateAvailable;
+                }
+                if (hasUpd) {
+                    StartInAppUpdateDownload();
+                }
+                return 0;
+            }
+            break;
+        }
+
+        case WM_AUDIO_DEVICE_CHANGED:
+            StopTestTone();
+            StopVizCapture();
+            SyncActiveDeviceAndApplySaved();
+            if (g_app.flyoutHwnd && IsWindowVisible(g_app.flyoutHwnd)) {
+                StartVizCapture();
+                InvalidateRect(g_app.flyoutHwnd, nullptr, FALSE);
+            }
+            return 0;
+
+        case WM_AUDIO_SESSION_CREATED:
+            ApplyBalanceToAllSessions(GetEffectiveBalance());
+            return 0;
+
+        case WM_SETTINGCHANGE:
+            ApplyDwmThemeToWindow(g_app.flyoutHwnd);
+            ApplyDwmThemeToWindow(g_app.tipHwnd);
+            ApplyDwmThemeToWindow(g_app.noticeHwnd);
+            if (g_app.flyoutHwnd && IsWindowVisible(g_app.flyoutHwnd)) InvalidateRect(g_app.flyoutHwnd, nullptr, FALSE);
+            if (g_app.noticeHwnd && IsWindowVisible(g_app.noticeHwnd)) InvalidateRect(g_app.noticeHwnd, nullptr, FALSE);
+            return 0;
+
+        case WM_SHOW_EXISTING_FLYOUT:
+            ShowFlyoutAtTray();
+            return 0;
+
+        case WM_UPDATE_CHECK_DONE: {
+            std::unique_ptr<UpdateCheckResult> res(reinterpret_cast<UpdateCheckResult*>(lParam));
+            g_app.updateCheckInFlight.store(false);
+            if (!res) return 0;
+
+            if (res->success && res->hasUpdate) {
+                {
+                    std::lock_guard<std::mutex> lock(g_app.stateMutex);
+                    g_app.updateAvailable = true;
+                    g_app.latestVersion = res->latestTag;
+                    if (!res->releaseUrl.empty()) {
+                        g_app.latestReleaseUrl = res->releaseUrl;
+                    }
+                    if (!res->downloadUrl.empty()) {
+                        g_app.latestDownloadUrl = res->downloadUrl;
+                    }
+                }
+                UpdateTrayIcon();
+                std::wstring body = L"Version " + res->latestTag + L" is ready. Click here to update.";
+                ShowTrayBalloon(L"Sound Balance update available", body);
+            } else if (res->manual) {
+                if (res->success) {
+                    std::wstring body = std::wstring(L"You're running the latest version (v") + kAppVersion + L").";
+                    ShowTrayBalloon(L"Sound Balance is up to date", body);
+                } else {
+                    ShowTrayBalloon(L"Update check failed", L"Couldn't reach GitHub right now. Try again later.");
+                }
+            }
+            return 0;
+        }
+
+        case WM_UPDATE_DOWNLOAD_DONE: {
+            std::unique_ptr<UpdateDownloadResult> res(reinterpret_cast<UpdateDownloadResult*>(lParam));
+            g_app.updateDownloadInFlight.store(false);
+            if (!res || !res->success) {
+                ShowTrayBalloon(L"Update download failed", L"Opening GitHub Releases page instead.");
+                OpenReleasesPage();
+                return 0;
+            }
+
+            std::wstring curExe = GetSelfExePath();
+            std::wstring curDir = GetParentDir(curExe);
+            bool needAdmin = !CanWriteToDir(curDir) && !IsProcessElevated();
+            std::wstring args = L"--apply-update \"" + curExe + L"\"";
+            HINSTANCE launched = ShellExecuteW(nullptr, needAdmin ? L"runas" : L"open",
+                                               res->tempExePath.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(launched) > 32) {
+                StopTestTone();
+                StopVizCapture();
+                SaveSettings();
+                PostQuitMessage(0);
+            } else {
+                DeleteFileW(res->tempExePath.c_str());
+                ShowTrayBalloon(L"Update canceled", L"Administrator permission is needed to update in Program Files.");
+            }
+            return 0;
+        }
+
+        case WM_QUERYENDSESSION:
+        case WM_ENDSESSION:
+            StopTestTone();
+            StopVizCapture();
+            SaveSettings();
+            ApplyBalanceToAllSessions(0);
+            return TRUE;
+
+        case WM_CLOSE:
+        case WM_DESTROY:
+            StopTestTone();
+            StopVizCapture();
+            SaveSettings();
+            ApplyBalanceToAllSessions(0);
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
