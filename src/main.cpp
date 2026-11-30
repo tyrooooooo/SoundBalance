@@ -111,7 +111,7 @@ constexpr int BTN_X = FLYOUT_W - PAD_X - BTN_W;
 constexpr int BTN_Y = 14;
 
 const wchar_t* kAppName = L"SoundBalance";
-const wchar_t* kAppVersion = L"1.2.0";
+const wchar_t* kAppVersion = L"1.1.0";
 const wchar_t* kGithubOwner = L"tyrooooooo";
 const wchar_t* kGithubRepo = L"SoundBalance";
 const wchar_t* kReleasesFallbackUrl = L"https://github.com/tyrooooooo/SoundBalance/releases/latest";
@@ -213,6 +213,7 @@ struct AppState {
     std::wstring latestDownloadUrl;
     std::atomic<bool> updateCheckInFlight{ false };
     std::atomic<bool> updateDownloadInFlight{ false };
+    std::atomic<bool> shuttingDown{ false };
 
     std::map<std::wstring, int> deviceBalances;
     std::mutex stateMutex;
@@ -483,6 +484,9 @@ void AttachSessionManager(IMMDevice* device) {
 }
 
 void ApplyBalanceToAllSessions(int effectiveBalance) {
+    if (g_app.shuttingDown.load()) {
+        effectiveBalance = 0;
+    }
     float leftScale = 1.0f;
     float rightScale = 1.0f;
     if (effectiveBalance < 0) {
@@ -525,8 +529,59 @@ void ApplyBalanceToAllSessions(int effectiveBalance) {
 }
 
 int GetEffectiveBalance() {
+    if (g_app.shuttingDown.load()) return 0;
     std::lock_guard<std::mutex> lock(g_app.stateMutex);
     return g_app.bypassed ? 0 : g_app.balance;
+}
+
+void ResetAllActiveEndpointsToCenter() {
+    // First reset cached session manager if present
+    ApplyBalanceToAllSessions(0);
+
+    if (!g_app.enumerator) return;
+
+    IMMDeviceCollection* collection = nullptr;
+    if (FAILED(g_app.enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection)) || !collection) {
+        return;
+    }
+
+    UINT devCount = 0;
+    if (SUCCEEDED(collection->GetCount(&devCount))) {
+        for (UINT d = 0; d < devCount; ++d) {
+            IMMDevice* dev = nullptr;
+            if (SUCCEEDED(collection->Item(d, &dev)) && dev) {
+                IAudioSessionManager2* mgr = nullptr;
+                if (SUCCEEDED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&mgr))) && mgr) {
+                    IAudioSessionEnumerator* sEnum = nullptr;
+                    if (SUCCEEDED(mgr->GetSessionEnumerator(&sEnum)) && sEnum) {
+                        int sCount = 0;
+                        if (SUCCEEDED(sEnum->GetCount(&sCount))) {
+                            for (int i = 0; i < sCount; ++i) {
+                                IAudioSessionControl* ctrl = nullptr;
+                                if (SUCCEEDED(sEnum->GetSession(i, &ctrl)) && ctrl) {
+                                    IChannelAudioVolume* chanVol = nullptr;
+                                    if (SUCCEEDED(ctrl->QueryInterface(__uuidof(IChannelAudioVolume), reinterpret_cast<void**>(&chanVol))) && chanVol) {
+                                        UINT chCount = 0;
+                                        if (SUCCEEDED(chanVol->GetChannelCount(&chCount)) && chCount > 0) {
+                                            for (UINT c = 0; c < chCount; ++c) {
+                                                chanVol->SetChannelVolume(c, 1.0f, nullptr);
+                                            }
+                                        }
+                                        chanVol->Release();
+                                    }
+                                    ctrl->Release();
+                                }
+                            }
+                        }
+                        sEnum->Release();
+                    }
+                    mgr->Release();
+                }
+                dev->Release();
+            }
+        }
+    }
+    collection->Release();
 }
 
 void EnsureUiAnimTimer() {
@@ -2166,10 +2221,11 @@ void ShowTrayContextMenu() {
             StartUpdateCheck(true);
         }
     } else if (cmd == ID_MENU_EXIT) {
+        g_app.shuttingDown.store(true);
         StopTestTone();
         StopVizCapture();
         SaveSettings();
-        ApplyBalanceToAllSessions(0);
+        ResetAllActiveEndpointsToCenter();
         PostQuitMessage(0);
     }
 }
@@ -2749,6 +2805,11 @@ bool IsUserProfilePath(const std::wstring& path) {
 }
 
 void CloseOtherSoundBalanceProcesses() {
+    HWND existing = FindWindowW(kHostClass, kAppName);
+    if (existing) {
+        PostMessageW(existing, WM_CLOSE, 0, 0);
+        Sleep(400);
+    }
     DWORD myPid = GetCurrentProcessId();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
@@ -3452,18 +3513,20 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_QUERYENDSESSION:
         case WM_ENDSESSION:
+            g_app.shuttingDown.store(true);
             StopTestTone();
             StopVizCapture();
             SaveSettings();
-            ApplyBalanceToAllSessions(0);
+            ResetAllActiveEndpointsToCenter();
             return TRUE;
 
         case WM_CLOSE:
         case WM_DESTROY:
+            g_app.shuttingDown.store(true);
             StopTestTone();
             StopVizCapture();
             SaveSettings();
-            ApplyBalanceToAllSessions(0);
+            ResetAllActiveEndpointsToCenter();
             PostQuitMessage(0);
             return 0;
     }
@@ -3669,9 +3732,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         DispatchMessageW(&msg);
     }
 
+    g_app.shuttingDown.store(true);
     StopTestTone();
     StopVizCapture();
-    ApplyBalanceToAllSessions(0);
+    ResetAllActiveEndpointsToCenter();
     Shell_NotifyIconW(NIM_DELETE, &nid);
     if (g_app.trayIcon) DestroyIcon(g_app.trayIcon);
     if (g_app.trayIconBypassed) DestroyIcon(g_app.trayIconBypassed);
