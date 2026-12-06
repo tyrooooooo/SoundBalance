@@ -1,9 +1,7 @@
 
 # SoundBalance
 
-<a href="https://github.com/tyrooooooo/SoundBalance/releases/latest/download/SoundBalance.exe">
-  <img height="44" alt="Download EXE" src="https://img.shields.io/github/v/release/tyrooooooo/SoundBalance?label=Download%20EXE&style=for-the-badge&color=1B5E20" />
-</a>
+[![Download EXE](https://img.shields.io/github/v/release/tyrooooooo/SoundBalance?label=Download%20EXE&style=for-the-badge&color=1B5E20)](https://github.com/tyrooooooo/SoundBalance/releases/latest/download/SoundBalance.exe)
 
 
 A tiny Windows 11 system-tray slider to balance Left and Right audio—made for broken or uneven earphones where one side is quieter than the other.
