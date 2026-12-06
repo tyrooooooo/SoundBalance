@@ -25,6 +25,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -62,17 +63,32 @@ constexpr UINT IDI_APP_ICON = 101;
 
 constexpr UINT ID_MENU_STARTUP = 2002;
 constexpr UINT ID_MENU_EXIT = 2003;
+constexpr UINT ID_MENU_VERSION_HDR = 2001;
 constexpr UINT ID_MENU_UPDATE = 2004;
+constexpr UINT ID_MENU_ABOUT = 2005;
+constexpr UINT ID_MENU_FEEDBACK = 2006;
 constexpr UINT ID_MENU_VIZ_OFF = 2100;
 constexpr UINT ID_MENU_VIZ_HORIZON = 2101;
 constexpr UINT ID_MENU_VIZ_TRACK = 2102;
 constexpr UINT ID_MENU_VIZ_HALO = 2103;
+constexpr UINT ID_MENU_VIZ_WAVE = 2104;
+constexpr UINT ID_MENU_VIZ_MIRROR = 2105;
+constexpr UINT ID_MENU_VIZ_EDGE = 2106;
+constexpr UINT ID_MENU_VIZ_SPARKS = 2107;
+constexpr UINT ID_MENU_VIZ_SCOPE = 2108;
+constexpr UINT ID_MENU_VIZ_AURA = 2109;
 
 enum VizMode : int {
     VIZ_OFF = 0,
     VIZ_HORIZON = 1,
     VIZ_TRACK_GLOW = 2,
-    VIZ_THUMB_HALO = 3
+    VIZ_THUMB_HALO = 3,
+    VIZ_LIQUID_WAVE = 4,
+    VIZ_MIRROR_WAVE = 5,
+    VIZ_EDGE_GLOW = 6,
+    VIZ_SPARKS = 7,
+    VIZ_WAVEFORM = 8,
+    VIZ_AURA = 9
 };
 
 constexpr UINT_PTR TIMER_UI_ANIM = 1;
@@ -111,7 +127,7 @@ constexpr int BTN_X = FLYOUT_W - PAD_X - BTN_W;
 constexpr int BTN_Y = 14;
 
 const wchar_t* kAppName = L"SoundBalance";
-const wchar_t* kAppVersion = L"1.1.0";
+const wchar_t* kAppVersion = L"1.3.0";
 const wchar_t* kGithubOwner = L"tyrooooooo";
 const wchar_t* kGithubRepo = L"SoundBalance";
 const wchar_t* kReleasesFallbackUrl = L"https://github.com/tyrooooooo/SoundBalance/releases/latest";
@@ -122,9 +138,87 @@ const wchar_t* kTipClass = L"SoundBalanceTipWnd";
 const wchar_t* kNoticeClass = L"SoundBalanceNoticeWnd";
 const wchar_t* kSetupClass = L"SoundBalanceSetupWnd";
 const wchar_t* kAppRegPath = L"Software\\SoundBalance";
+const wchar_t* kUninstallRegPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SoundBalance";
+const wchar_t* kUninstallClass = L"SoundBalanceUninstallWnd";
 
 constexpr GUID kSubFormatFloat = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 constexpr GUID kSubFormatPcm   = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+
+// -----------------------------------------------------------------------------
+// Audio Graph data model
+//   VizInput : produced by the WASAPI capture thread (real FFT / envelope analysis)
+//   VizState : advanced on the UI timer with dt-based physics (springs, gravity, waves)
+// All values are display-scaled to 0..1 unless noted otherwise.
+// -----------------------------------------------------------------------------
+constexpr size_t VIZ_SCOPE_N = 96;
+constexpr size_t VIZ_WAVE_N = 48;
+constexpr size_t VIZ_PARTICLES = 56;
+constexpr size_t VIZ_RIPPLES = 4;
+
+struct VizInput {
+    std::array<float, VIZ_BANDS> mono{};   // log-spaced spectrum of the L+R mix (bass -> treble)
+    std::array<float, VIZ_BANDS> left{};   // same, left channel only
+    std::array<float, VIZ_BANDS> right{};  // same, right channel only
+    std::array<float, VIZ_SCOPE_N> scope{}; // trigger-aligned waveform, -1..1
+    float peakL = 0.0f;                    // channel peak since last analysis
+    float peakR = 0.0f;
+    float rmsL = 0.0f;                     // channel RMS since last analysis (VU-like body of the meter)
+    float rmsR = 0.0f;
+    float level = 0.0f;                    // overall loudness (RMS based)
+    float bass = 0.0f;                     // low-latency bass envelope (time domain)
+    float centroid = 0.5f;                 // spectral centroid, 0 = bass .. 1 = treble
+    float beatStrength = 0.0f;             // strength of the most recent kick
+    uint32_t beatSeq = 0;                  // increments on every detected kick
+};
+
+struct VizState {
+    struct Bars {
+        std::array<float, VIZ_BANDS> h{};     // bar height
+        std::array<float, VIZ_BANDS> v{};     // fall velocity (gravity)
+        std::array<float, VIZ_BANDS> cap{};   // peak-hold cap height
+        std::array<float, VIZ_BANDS> capV{};  // cap fall velocity
+        std::array<float, VIZ_BANDS> capT{};  // cap hold timer
+    };
+    struct Ripple { float age = 0.0f; float life = 1.0f; float str = 0.0f; bool on = false; };
+    struct Particle { float x = 0.0f; float y = 0.0f; float vx = 0.0f; float vy = 0.0f; float age = 0.0f; float life = 1.0f; float r = 1.0f; bool on = false; };
+
+    double lastTime = 0.0;
+    bool primed = false;
+    float time = 0.0f;
+
+    Bars mono;
+    Bars left;
+    Bars right;
+
+    float lvlL = 0.0f, lvlR = 0.0f;           // stereo meter ballistics (RMS body)
+    float pkL = 0.0f, pkR = 0.0f;             // fast peak followers feeding the hold markers
+    float holdL = 0.0f, holdR = 0.0f;         // peak-hold markers
+    float holdVL = 0.0f, holdVR = 0.0f;
+    float holdTL = 0.0f, holdTR = 0.0f;
+    float level = 0.0f;
+    float bass = 0.0f;
+    float centroid = 0.5f;
+
+    float kick = 0.0f, kickV = 0.0f;          // thumb halo spring
+    std::array<Ripple, VIZ_RIPPLES> ripples{};
+    uint32_t lastBeat = 0;
+
+    std::array<float, VIZ_WAVE_N> waveH{}, waveV{};   // liquid surface (front)
+    std::array<float, VIZ_WAVE_N> backH{}, backV{};   // liquid surface (back)
+
+    std::array<Particle, VIZ_PARTICLES> parts{};
+    std::array<float, VIZ_BANDS> prevTarget{};
+    float emitAcc = 0.0f;
+    uint32_t rng = 0x9E3779B9u;
+
+    std::array<float, VIZ_SCOPE_N> scope{};   // phosphor-smoothed waveform
+    std::array<float, VIZ_SCOPE_N> trail1{};  // afterglow traces
+    std::array<float, VIZ_SCOPE_N> trail2{};
+    float trailT = 0.0f;
+
+    std::array<float, 3> auraE{}, auraEV{};   // bass / mid / treble blob energy springs
+    std::array<float, 3> auraX{}, auraXV{};   // blob horizontal positions (0..1)
+};
 
 class DeviceNotificationClient;
 class SessionNotificationClient;
@@ -162,14 +256,8 @@ struct AppState {
     // Live audio visualizer state (captured via WASAPI loopback while flyout is open)
     std::atomic<bool> vizRunning{ false };
     std::thread vizThread;
-    float vizTargetLeft = 0.0f;
-    float vizTargetRight = 0.0f;
-    float vizTargetOverall = 0.0f;
-    std::array<float, VIZ_BANDS> vizTargetBands{};
-    float vizLeft = 0.0f;
-    float vizRight = 0.0f;
-    float vizOverall = 0.0f;
-    std::array<float, VIZ_BANDS> vizBands{};
+    VizInput vizIn;   // latest analysis from the capture thread (guarded by stateMutex)
+    VizState vizSt;   // physics state advanced by the UI animation timer (guarded by stateMutex)
 
     // Hover states
     bool hpHovered = false;
@@ -281,7 +369,7 @@ void LoadSettings() {
         if (colon != std::string::npos) {
             size_t p = colon + 1;
             while (p < content.size() && (content[p] == ' ' || content[p] == '\t')) ++p;
-            if (p < content.size() && content[p] >= '0' && content[p] <= '3') {
+            if (p < content.size() && content[p] >= '0' && content[p] <= static_cast<char>('0' + VIZ_AURA)) {
                 g_app.vizMode = content[p] - '0';
             }
         }
@@ -591,22 +679,769 @@ void EnsureUiAnimTimer() {
 }
 
 // -----------------------------------------------------------------------------
+// Audio Graph DSP
+//   * multi-resolution FFT -> log-spaced bands (long windows for bass, short for treble)
+//   * stereo spectra from a single complex FFT (L on the real part, R on the imaginary part)
+//   * time-domain peak / RMS metering, low-latency bass envelope and kick detection
+//   * trigger-aligned oscilloscope snapshot
+// -----------------------------------------------------------------------------
+constexpr double kVizPi = 3.14159265358979323846;
+
+struct VizFftPlan {
+    int n = 0;
+    float winSum = 1.0f;
+    std::vector<float> win;
+    std::vector<float> cosT;
+    std::vector<float> sinT;
+    std::vector<float> re;
+    std::vector<float> im;
+    std::vector<uint32_t> rev;
+
+    void Init(int size) {
+        n = size;
+        win.assign(static_cast<size_t>(n), 0.0f);
+        cosT.assign(static_cast<size_t>(n / 2), 0.0f);
+        sinT.assign(static_cast<size_t>(n / 2), 0.0f);
+        re.assign(static_cast<size_t>(n), 0.0f);
+        im.assign(static_cast<size_t>(n), 0.0f);
+        rev.assign(static_cast<size_t>(n), 0u);
+
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            double w = 0.5 - 0.5 * std::cos(2.0 * kVizPi * static_cast<double>(i) / static_cast<double>(n));
+            win[static_cast<size_t>(i)] = static_cast<float>(w);
+            sum += w;
+        }
+        winSum = static_cast<float>(sum);
+        for (int k = 0; k < n / 2; ++k) {
+            double a = 2.0 * kVizPi * static_cast<double>(k) / static_cast<double>(n);
+            cosT[static_cast<size_t>(k)] = static_cast<float>(std::cos(a));
+            sinT[static_cast<size_t>(k)] = static_cast<float>(std::sin(a));
+        }
+        int bits = 0;
+        while ((1 << bits) < n) ++bits;
+        for (int i = 0; i < n; ++i) {
+            uint32_t r = 0;
+            uint32_t x = static_cast<uint32_t>(i);
+            for (int b = 0; b < bits; ++b) {
+                r = (r << 1) | (x & 1u);
+                x >>= 1;
+            }
+            rev[static_cast<size_t>(i)] = r;
+        }
+    }
+
+    // In-place forward complex FFT of (re, im).
+    void Forward() {
+        for (int i = 0; i < n; ++i) {
+            int j = static_cast<int>(rev[static_cast<size_t>(i)]);
+            if (j > i) {
+                std::swap(re[static_cast<size_t>(i)], re[static_cast<size_t>(j)]);
+                std::swap(im[static_cast<size_t>(i)], im[static_cast<size_t>(j)]);
+            }
+        }
+        for (int len = 2; len <= n; len <<= 1) {
+            int half = len >> 1;
+            int step = n / len;
+            for (int i = 0; i < n; i += len) {
+                for (int k = 0; k < half; ++k) {
+                    float wr = cosT[static_cast<size_t>(k * step)];
+                    float wi = -sinT[static_cast<size_t>(k * step)];
+                    size_t a = static_cast<size_t>(i + k);
+                    size_t b = a + static_cast<size_t>(half);
+                    float tr = re[b] * wr - im[b] * wi;
+                    float ti = re[b] * wi + im[b] * wr;
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
+                }
+            }
+        }
+    }
+};
+
+struct VizBiquad {
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
+    double z1 = 0.0, z2 = 0.0;
+
+    void SetLowPass(double fs, double fc, double q) {
+        double w0 = 2.0 * kVizPi * fc / fs;
+        double alpha = std::sin(w0) / (2.0 * q);
+        double cw = std::cos(w0);
+        double a0 = 1.0 + alpha;
+        b0 = ((1.0 - cw) * 0.5) / a0;
+        b1 = (1.0 - cw) / a0;
+        b2 = b0;
+        a1 = (-2.0 * cw) / a0;
+        a2 = (1.0 - alpha) / a0;
+        z1 = z2 = 0.0;
+    }
+    float Process(float xf) {
+        double x = static_cast<double>(xf);
+        double y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        return static_cast<float>(y);
+    }
+};
+
+class VizAnalyzer {
+public:
+    void Init(double sampleRate) {
+        rate_ = (std::max)(8000.0, sampleRate);
+
+        int nl = 512;
+        while (static_cast<double>(nl) < rate_ * 0.075 && nl < 32768) nl <<= 1;
+        for (int p = 0; p < kPlans; ++p) {
+            plans_[p].Init((std::max)(256, nl >> p));
+        }
+        ringSize_ = static_cast<size_t>(nl);
+        ringMask_ = ringSize_ - 1u;
+        ringL_.assign(ringSize_, 0.0f);
+        ringR_.assign(ringSize_, 0.0f);
+        for (int p = 0; p < kPlans; ++p) {
+            size_t half = static_cast<size_t>(plans_[p].n / 2);
+            pm_[p].assign(half, 0.0f);
+            pl_[p].assign(half, 0.0f);
+            pr_[p].assign(half, 0.0f);
+        }
+
+        // Log-spaced band centres with overlapping triangular responses (partition of unity).
+        const double lo = 40.0;
+        const double hi = (std::min)(16000.0, rate_ * 0.45);
+        const double r = std::pow(hi / lo, 1.0 / static_cast<double>(VIZ_BANDS));
+        const double lnr = std::log(r);
+        for (size_t b = 0; b < VIZ_BANDS; ++b) {
+            double fc = lo * std::pow(r, static_cast<double>(b) + 0.5);
+            tilt_[b] = static_cast<float>(1.5 * std::log2(fc / 1000.0));
+
+            // pick the shortest window that still resolves this band (>= ~1.5 bins per half width)
+            double halfHz = fc * (r - 1.0);
+            int plan = 0;
+            for (int p = kPlans - 1; p >= 0; --p) {
+                double df = rate_ / static_cast<double>(plans_[p].n);
+                if (halfHz >= 1.5 * df) { plan = p; break; }
+            }
+            Tap& tap = taps_[b];
+            tap.plan = plan;
+            tap.k0 = 0;
+            tap.w.clear();
+            planUsed_[plan] = true;
+
+            const int n = plans_[plan].n;
+            const double df = rate_ / static_cast<double>(n);
+            int first = -1;
+            std::vector<float> ws;
+            for (int k = 1; k < n / 2; ++k) {
+                double acc = 0.0;
+                for (int sub = 0; sub < 8; ++sub) {
+                    double f = (static_cast<double>(k) - 0.5 + (static_cast<double>(sub) + 0.5) / 8.0) * df;
+                    double tri = 1.0 - std::fabs(std::log(f / fc)) / lnr;
+                    if (tri > 0.0) acc += tri;
+                }
+                float wgt = static_cast<float>(acc / 8.0);
+                if (wgt > 1e-4f) {
+                    if (first < 0) first = k;
+                    ws.push_back(wgt);
+                } else if (first >= 0) {
+                    break;
+                }
+            }
+            tap.k0 = (first < 0) ? 1 : first;
+            tap.w = ws;
+        }
+
+        // Bass envelope: 4th-order Butterworth low-pass (Linkwitz-ish) at 140 Hz
+        bassLp0_.SetLowPass(rate_, 140.0, 0.5412);
+        bassLp1_.SetLowPass(rate_, 140.0, 1.3066);
+        bassAtk_ = 1.0 - std::exp(-1.0 / (rate_ * 0.008));
+        bassRel_ = 1.0 - std::exp(-1.0 / (rate_ * 0.045));
+
+        scopeWin_ = static_cast<size_t>(std::lround(rate_ * 0.024));
+        scopeWin_ = (std::max)(scopeWin_, VIZ_SCOPE_N);
+        scopeSearch_ = static_cast<size_t>(std::lround(rate_ * 0.025));
+        if (scopeWin_ + scopeSearch_ + 4u > ringSize_) {
+            scopeSearch_ = (ringSize_ > scopeWin_ + 4u) ? (ringSize_ - scopeWin_ - 4u) : 0u;
+        }
+        Reset();
+    }
+
+    void Reset() {
+        std::fill(ringL_.begin(), ringL_.end(), 0.0f);
+        std::fill(ringR_.begin(), ringR_.end(), 0.0f);
+        pos_ = 0;
+        zeroRun_ = ringSize_;
+        peakL_ = peakR_ = 0.0f;
+        sumL_ = sumR_ = 0.0;
+        count_ = 0;
+        bassMs_ = 0.0;
+        agcBand_ = -54.0f;
+        agcLvl_ = -40.0f;
+        agcBass_ = -46.0f;
+        scopeRef_ = 0.05f;
+        troughBass_ = 0.0f;
+        peakBass_ = 0.02f;
+        prevBass_ = 0.0f;
+        clock_ = 0.0;
+        lastBeat_ = -10.0;
+        beatSeq_ = 0;
+        beatStrength_ = 0.0f;
+        bassLp0_.z1 = bassLp0_.z2 = bassLp1_.z1 = bassLp1_.z2 = 0.0;
+    }
+
+    // Append n stereo frames (floats in -1..1).
+    void Push(const float* l, const float* r, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            float a = l[i];
+            float b = r[i];
+            ringL_[pos_] = a;
+            ringR_[pos_] = b;
+            pos_ = (pos_ + 1u) & ringMask_;
+
+            float aa = std::fabs(a);
+            float bb = std::fabs(b);
+            if (aa > peakL_) peakL_ = aa;
+            if (bb > peakR_) peakR_ = bb;
+            sumL_ += static_cast<double>(a) * a;
+            sumR_ += static_cast<double>(b) * b;
+            ++count_;
+
+            float m = 0.5f * (a + b);
+            float y = bassLp1_.Process(bassLp0_.Process(m));
+            double y2 = static_cast<double>(y) * y;
+            bassMs_ += (y2 - bassMs_) * ((y2 > bassMs_) ? bassAtk_ : bassRel_);
+
+            if (aa + bb > 1e-7f) zeroRun_ = 0;
+            else if (zeroRun_ < ringSize_) ++zeroRun_;
+        }
+    }
+
+    void PushSilence(size_t n) {
+        n = (std::min)(n, ringSize_);
+        for (size_t i = 0; i < n; ++i) {
+            ringL_[pos_] = 0.0f;
+            ringR_[pos_] = 0.0f;
+            pos_ = (pos_ + 1u) & ringMask_;
+            double y2 = 0.0;
+            bassLp1_.Process(bassLp0_.Process(0.0f));
+            bassMs_ += (y2 - bassMs_) * bassRel_;
+            ++count_;
+        }
+        zeroRun_ = (std::min)(zeroRun_ + n, ringSize_);
+    }
+
+    void Process(float dt, VizInput& o) {
+        dt = std::clamp(dt, 0.001f, 0.1f);
+        clock_ += static_cast<double>(dt);
+
+        const bool silent = (zeroRun_ >= ringSize_);
+        std::array<float, VIZ_BANDS> dbM{}, dbL{}, dbR{};
+        dbM.fill(-120.0f);
+        dbL.fill(-120.0f);
+        dbR.fill(-120.0f);
+
+        if (!silent) {
+            for (int p = 0; p < kPlans; ++p) {
+                if (!planUsed_[p]) continue;
+                RunPlan(p);
+                const float norm = 4.0f / (plans_[p].winSum * plans_[p].winSum) / 1.5f;
+                for (size_t b = 0; b < VIZ_BANDS; ++b) {
+                    const Tap& tap = taps_[b];
+                    if (tap.plan != p) continue;
+                    float em = 0.0f, el = 0.0f, er = 0.0f;
+                    const size_t half = pm_[p].size();
+                    for (size_t j = 0; j < tap.w.size(); ++j) {
+                        size_t k = static_cast<size_t>(tap.k0) + j;
+                        if (k >= half) break;
+                        float wgt = tap.w[j];
+                        em += wgt * pm_[p][k];
+                        el += wgt * pl_[p][k];
+                        er += wgt * pr_[p][k];
+                    }
+                    dbM[b] = 10.0f * std::log10((std::max)(em * norm, 1e-14f)) + tilt_[b];
+                    dbL[b] = 10.0f * std::log10((std::max)(el * norm, 1e-14f)) + tilt_[b];
+                    dbR[b] = 10.0f * std::log10((std::max)(er * norm, 1e-14f)) + tilt_[b];
+                }
+            }
+        }
+
+        // ---- spectrum -> 0..1 with a slow automatic reference so quiet playback stays lively ----
+        float maxDb = -120.0f;
+        for (size_t b = 0; b < VIZ_BANDS; ++b) maxDb = (std::max)(maxDb, dbM[b]);
+        if (maxDb > agcBand_) agcBand_ += (maxDb - agcBand_) * (1.0f - std::exp(-dt / 0.045f));
+        else agcBand_ -= 4.0f * dt;
+        agcBand_ = (std::max)(agcBand_, -54.0f);
+
+        constexpr float kRange = 46.0f;
+        auto mapBand = [&](float db) {
+            float x = std::clamp((db - (agcBand_ - kRange)) / kRange, 0.0f, 1.0f);
+            float gate = std::clamp((db + 86.0f) / 14.0f, 0.0f, 1.0f);
+            return std::pow(x, 1.3f) * gate;   // mild expansion: loud bands stand out from the floor
+        };
+        float sumW = 0.0f, sumWX = 0.0f;
+        for (size_t b = 0; b < VIZ_BANDS; ++b) {
+            o.mono[b] = mapBand(dbM[b]);
+            o.left[b] = mapBand(dbL[b]);
+            o.right[b] = mapBand(dbR[b]);
+            float w2 = o.mono[b] * o.mono[b];
+            sumW += w2;
+            sumWX += w2 * (static_cast<float>(b) / static_cast<float>(VIZ_BANDS - 1));
+        }
+        o.centroid = (sumW > 1e-4f) ? (sumWX / sumW) : 0.5f;
+
+        // ---- time-domain metering ----
+        float pkL = peakL_, pkR = peakR_;
+        float rms = 0.0f, rmsL = 0.0f, rmsR = 0.0f;
+        if (count_ > 0) {
+            rms = static_cast<float>(std::sqrt(0.5 * (sumL_ + sumR_) / static_cast<double>(count_)));
+            rmsL = static_cast<float>(std::sqrt(sumL_ / static_cast<double>(count_)));
+            rmsR = static_cast<float>(std::sqrt(sumR_ / static_cast<double>(count_)));
+        }
+        peakL_ = peakR_ = 0.0f;
+        sumL_ = sumR_ = 0.0;
+        count_ = 0;
+
+        auto toDb = [](float a) { return 20.0f * std::log10((std::max)(a, 1e-7f)); };
+        float pkDb = toDb((std::max)(pkL, pkR));
+        if (pkDb > agcLvl_) agcLvl_ += (pkDb - agcLvl_) * (1.0f - std::exp(-dt / 0.04f));
+        else agcLvl_ -= 2.5f * dt;
+        agcLvl_ = (std::max)(agcLvl_, -40.0f);
+
+        auto mapLvl = [&](float db, float ref, float range) {
+            float x = std::clamp((db - (ref - range)) / range, 0.0f, 1.0f);
+            float gate = std::clamp((db + 80.0f) / 12.0f, 0.0f, 1.0f);
+            return x * gate;
+        };
+        o.peakL = mapLvl(toDb(pkL), agcLvl_, 40.0f);
+        o.peakR = mapLvl(toDb(pkR), agcLvl_, 40.0f);
+        o.rmsL = mapLvl(toDb(rmsL), agcLvl_ - 3.0f, 26.0f);
+        o.rmsR = mapLvl(toDb(rmsR), agcLvl_ - 3.0f, 26.0f);
+        o.level = mapLvl(toDb(rms), agcLvl_ - 12.0f, 30.0f);
+
+        // ---- bass envelope + kick detection (low latency, independent of FFT size) ----
+        float env = static_cast<float>(std::sqrt((std::max)(bassMs_, 0.0)));
+        float bDb = toDb(env);
+        if (bDb > agcBass_) agcBass_ += (bDb - agcBass_) * (1.0f - std::exp(-dt / 0.05f));
+        else agcBass_ -= 2.5f * dt;
+        agcBass_ = (std::max)(agcBass_, -46.0f);
+        o.bass = mapLvl(bDb, agcBass_, 24.0f);
+
+        // A kick is a fast rise out of a recent trough that is also strong relative to recent kicks.
+        // Sustained bass, steady tones and noise do not satisfy that, so they do not retrigger.
+        if (env < troughBass_) troughBass_ = env;
+        else troughBass_ += (env - troughBass_) * (1.0f - std::exp(-dt / 0.12f));
+        peakBass_ = (std::max)(env, (std::max)(0.01f, peakBass_ * std::exp(-dt / 2.5f)));
+        bool rising = env > prevBass_ * 1.02f + 1e-5f;
+        if (env > 1.9f * troughBass_ + 0.003f && env > 0.30f * peakBass_ && env > 0.004f &&
+            rising && (clock_ - lastBeat_) > 0.14) {
+            ++beatSeq_;
+            lastBeat_ = clock_;
+            beatStrength_ = std::clamp(0.35f + 0.65f * (env / peakBass_), 0.35f, 1.0f);
+        }
+        prevBass_ = env;
+        o.beatSeq = beatSeq_;
+        o.beatStrength = beatStrength_;
+
+        // ---- oscilloscope snapshot ----
+        BuildScope(dt, silent, o);
+    }
+
+private:
+    static constexpr int kPlans = 4;
+    struct Tap { int plan = 0; int k0 = 1; std::vector<float> w; };
+
+    void RunPlan(int p) {
+        VizFftPlan& pl = plans_[p];
+        const int n = pl.n;
+        const size_t base = pos_ + ringSize_ - static_cast<size_t>(n);
+        for (int i = 0; i < n; ++i) {
+            size_t idx = (base + static_cast<size_t>(i)) & ringMask_;
+            float w = pl.win[static_cast<size_t>(i)];
+            pl.re[static_cast<size_t>(i)] = ringL_[idx] * w;
+            pl.im[static_cast<size_t>(i)] = ringR_[idx] * w;
+        }
+        pl.Forward();
+
+        const int half = n / 2;
+        for (int k = 1; k < half; ++k) {
+            size_t a = static_cast<size_t>(k);
+            size_t m = static_cast<size_t>(n - k);
+            float lr = 0.5f * (pl.re[a] + pl.re[m]);
+            float li = 0.5f * (pl.im[a] - pl.im[m]);
+            float rr = 0.5f * (pl.im[a] + pl.im[m]);
+            float ri = -0.5f * (pl.re[a] - pl.re[m]);
+            float mr = 0.5f * (lr + rr);
+            float mi = 0.5f * (li + ri);
+            pl_[p][a] = lr * lr + li * li;
+            pr_[p][a] = rr * rr + ri * ri;
+            pm_[p][a] = mr * mr + mi * mi;
+        }
+    }
+
+    float MonoBack(size_t back) const {
+        size_t idx = (pos_ + ringSize_ - 1u - back) & ringMask_;
+        return 0.5f * (ringL_[idx] + ringR_[idx]);
+    }
+
+    void BuildScope(float dt, bool silent, VizInput& o) {
+        if (silent) {
+            o.scope.fill(0.0f);
+            scopeRef_ = (std::max)(0.05f, scopeRef_ * std::exp(-dt / 0.8f));
+            return;
+        }
+        // newest-first indexing: sample(back) with back = 0 being the newest sample
+        // choose the most recent rising zero crossing so periodic signals hold still
+        size_t off = 0;
+        for (size_t cand = 0; cand <= scopeSearch_; ++cand) {
+            size_t bs = scopeWin_ + cand;
+            float older = 0.25f * (MonoBack(bs + 1) + 2.0f * MonoBack(bs) + MonoBack(bs - 1));
+            float newer = 0.25f * (MonoBack(bs) + 2.0f * MonoBack(bs - 1) + MonoBack(bs - 2));
+            if (older <= 0.0f && newer > 0.0f) { off = cand; break; }
+        }
+        const size_t start = scopeWin_ + off;
+        const size_t block = (std::max)(static_cast<size_t>(1), scopeWin_ / VIZ_SCOPE_N);
+        float peak = 0.0f;
+        std::array<float, VIZ_SCOPE_N> raw{};
+        for (size_t j = 0; j < VIZ_SCOPE_N; ++j) {
+            float acc = 0.0f;
+            for (size_t t = 0; t < block; ++t) {
+                size_t back = start - (std::min)(start, j * block + t);
+                acc += MonoBack(back);
+            }
+            raw[j] = acc / static_cast<float>(block);
+            peak = (std::max)(peak, std::fabs(raw[j]));
+        }
+        if (peak > scopeRef_) scopeRef_ = peak;
+        else scopeRef_ = (std::max)(0.05f, scopeRef_ * std::exp(-dt / 1.1f));
+        const float inv = 1.0f / (std::max)(0.05f, scopeRef_ * 0.8f);
+        for (size_t j = 0; j < VIZ_SCOPE_N; ++j) {
+            float v = raw[j] * inv;
+            float lifted = std::copysign(std::pow(std::fabs(v), 0.72f), v);   // lift quiet detail
+            o.scope[j] = std::clamp(lifted, -1.2f, 1.2f);
+        }
+    }
+
+    double rate_ = 48000.0;
+    VizFftPlan plans_[kPlans];
+    bool planUsed_[kPlans] = { false, false, false, false };
+    std::vector<float> pm_[kPlans], pl_[kPlans], pr_[kPlans];
+    std::array<Tap, VIZ_BANDS> taps_{};
+    std::array<float, VIZ_BANDS> tilt_{};
+
+    std::vector<float> ringL_, ringR_;
+    size_t ringSize_ = 0;
+    size_t ringMask_ = 0;
+    size_t pos_ = 0;
+    size_t zeroRun_ = 0;
+
+    float peakL_ = 0.0f, peakR_ = 0.0f;
+    double sumL_ = 0.0, sumR_ = 0.0;
+    size_t count_ = 0;
+
+    VizBiquad bassLp0_, bassLp1_;
+    double bassAtk_ = 0.01, bassRel_ = 0.001;
+    double bassMs_ = 0.0;
+    float troughBass_ = 0.0f, peakBass_ = 0.02f, prevBass_ = 0.0f;
+    double clock_ = 0.0, lastBeat_ = -10.0;
+    uint32_t beatSeq_ = 0;
+    float beatStrength_ = 0.0f;
+
+    float agcBand_ = -54.0f, agcLvl_ = -40.0f, agcBass_ = -46.0f;
+    float scopeRef_ = 0.05f;
+    size_t scopeWin_ = 1024, scopeSearch_ = 1024;
+};
+
+// -----------------------------------------------------------------------------
+// Audio Graph physics
+//   Advanced from the UI timer with the real elapsed time (dt), so motion looks the same
+//   at 30, 60 or 144 fps: gravity falloff + peak caps, damped springs, a 1-D wave
+//   equation for the liquid, and a small particle system.
+// -----------------------------------------------------------------------------
+inline float VizRand01(uint32_t& s) {
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    return static_cast<float>(s & 0xFFFFFFu) / 16777216.0f;
+}
+
+inline float VizFollow(float cur, float target, float dt, float tauUp, float tauDown) {
+    float tau = (target > cur) ? tauUp : tauDown;
+    return cur + (target - cur) * (1.0f - std::exp(-dt / tau));
+}
+
+// Bars rise quickly and fall under gravity; caps hold briefly, then fall faster than a bar would.
+inline void VizStepBars(VizState::Bars& b, const std::array<float, VIZ_BANDS>& tgt, float dt) {
+    const float atk = 1.0f - std::exp(-dt / 0.026f);
+    constexpr float kBarGravity = 7.0f;   // a full-height bar drops in ~0.5 s
+    constexpr float kCapGravity = 2.8f;
+    constexpr float kCapHold = 0.30f;
+    for (size_t i = 0; i < VIZ_BANDS; ++i) {
+        float t = std::clamp(tgt[i], 0.0f, 1.0f);
+        float& h = b.h[i];
+        float& v = b.v[i];
+        if (t >= h) {
+            h += (t - h) * atk;
+            v = 0.0f;
+        } else {
+            v += kBarGravity * dt;
+            h -= v * dt;
+            if (h <= t) { h = t; v = 0.0f; }
+        }
+        float& c = b.cap[i];
+        if (h >= c) {
+            c = h;
+            b.capT[i] = 0.0f;
+            b.capV[i] = 0.0f;
+        } else {
+            b.capT[i] += dt;
+            if (b.capT[i] > kCapHold) {
+                b.capV[i] += kCapGravity * dt;
+                c -= b.capV[i] * dt;
+                if (c <= h) { c = h; b.capV[i] = 0.0f; }
+            }
+        }
+    }
+}
+
+inline void VizStepHold(float level, float& hold, float& holdV, float& holdT, float dt) {
+    if (level >= hold) {
+        hold = level;
+        holdV = 0.0f;
+        holdT = 0.0f;
+        return;
+    }
+    holdT += dt;
+    if (holdT > 0.55f) {
+        holdV += 3.2f * dt;
+        hold -= holdV * dt;
+        if (hold <= level) { hold = level; holdV = 0.0f; }
+    }
+}
+
+// Damped spring chain (discretised wave equation): every column is pulled toward its swell target,
+// coupled to its neighbours so disturbances travel, and damped. Sub-stepped so it stays stable for any dt.
+inline void VizStepWave(std::array<float, VIZ_WAVE_N>& h, std::array<float, VIZ_WAVE_N>& v,
+                        const std::array<float, VIZ_WAVE_N>& swell, float dt, float K, float C2, float D) {
+    const int sub = (std::max)(1, static_cast<int>(std::ceil(dt / 0.006f)));
+    const float d = dt / static_cast<float>(sub);
+    for (int s = 0; s < sub; ++s) {
+        for (size_t i = 0; i < VIZ_WAVE_N; ++i) {
+            float l = h[(i == 0) ? 0 : i - 1];
+            float r = h[(i + 1 >= VIZ_WAVE_N) ? VIZ_WAVE_N - 1 : i + 1];
+            float a = K * (swell[i] - h[i]) + C2 * (l + r - 2.0f * h[i]) - D * v[i];
+            v[i] += a * d;
+        }
+        for (size_t i = 0; i < VIZ_WAVE_N; ++i) {
+            h[i] += v[i] * d;
+            h[i] = std::clamp(h[i], -1.0f, 2.0f);
+        }
+    }
+}
+
+inline void VizStepSpring(float& x, float& v, float target, float k, float c, float dt) {
+    const int sub = (std::max)(1, static_cast<int>(std::ceil(dt / 0.008f)));
+    const float d = dt / static_cast<float>(sub);
+    for (int s = 0; s < sub; ++s) {
+        float a = k * (target - x) - c * v;
+        v += a * d;
+        x += v * d;
+    }
+}
+
+inline void VizStep(VizState& st, const VizInput& in, int mode, float dt) {
+    dt = std::clamp(dt, 0.001f, 0.05f);
+    st.time += dt;
+    if (st.time > 4096.0f) st.time -= 4096.0f;
+
+    // ---- spectrum bars (mono + stereo) ----
+    VizStepBars(st.mono, in.mono, dt);
+    VizStepBars(st.left, in.left, dt);
+    VizStepBars(st.right, in.right, dt);
+
+    // ---- stereo meters ----
+    st.lvlL = VizFollow(st.lvlL, in.rmsL, dt, 0.020f, 0.18f);
+    st.lvlR = VizFollow(st.lvlR, in.rmsR, dt, 0.020f, 0.18f);
+    st.pkL = VizFollow(st.pkL, in.peakL, dt, 0.004f, 0.10f);
+    st.pkR = VizFollow(st.pkR, in.peakR, dt, 0.004f, 0.10f);
+    VizStepHold((std::max)(st.pkL, st.lvlL), st.holdL, st.holdVL, st.holdTL, dt);
+    VizStepHold((std::max)(st.pkR, st.lvlR), st.holdR, st.holdVR, st.holdTR, dt);
+    st.level = VizFollow(st.level, in.level, dt, 0.030f, 0.22f);
+    st.bass = VizFollow(st.bass, in.bass, dt, 0.008f, 0.14f);
+    st.centroid = VizFollow(st.centroid, in.centroid, dt, 0.14f, 0.14f);
+
+    // ---- thumb halo: spring pushed by bass, kicked by detected beats ----
+    VizStepSpring(st.kick, st.kickV, 0.85f * st.bass + 0.15f * st.level, 170.0f, 13.0f, dt);
+    st.kick = std::clamp(st.kick, -0.3f, 1.6f);
+    st.kickV = std::clamp(st.kickV, -14.0f, 14.0f);
+    if (in.beatSeq != st.lastBeat) {
+        st.lastBeat = in.beatSeq;
+        st.kickV += 5.0f * in.beatStrength;
+        size_t slot = 0;
+        float oldest = -1.0f;
+        for (size_t i = 0; i < VIZ_RIPPLES; ++i) {
+            if (!st.ripples[i].on) { slot = i; oldest = 1e9f; break; }
+            if (st.ripples[i].age > oldest) { oldest = st.ripples[i].age; slot = i; }
+        }
+        st.ripples[slot].on = true;
+        st.ripples[slot].age = 0.0f;
+        st.ripples[slot].str = in.beatStrength;
+        st.ripples[slot].life = 0.62f + 0.30f * in.beatStrength;
+    }
+    for (auto& rp : st.ripples) {
+        if (!rp.on) continue;
+        rp.age += dt;
+        if (rp.age >= rp.life) rp.on = false;
+    }
+
+    // ---- positive spectral change per band (drives liquid impulses and sparks) ----
+    std::array<float, VIZ_BANDS> flux{};
+    float fluxSum = 0.0f;
+    for (size_t b = 0; b < VIZ_BANDS; ++b) {
+        flux[b] = (std::max)(0.0f, in.mono[b] - st.prevTarget[b]);
+        fluxSum += flux[b];
+        st.prevTarget[b] = in.mono[b];
+    }
+
+    // ---- liquid wave ----
+    // Layout mirrors the spectrum around the centre: bass in the middle, treble toward the edges,
+    // left half driven by the left channel and right half by the right channel.
+    if (mode == VIZ_LIQUID_WAVE) {
+        auto bandAvg = [&](size_t a0, size_t b0) {
+            float acc = 0.0f;
+            for (size_t i = a0; i < b0; ++i) acc += st.mono.h[i];
+            return acc / static_cast<float>(b0 - a0);
+        };
+        const float bassE = bandAvg(0, 6), midE = bandAvg(6, 14), hiE = bandAvg(14, VIZ_BANDS);
+        const float A1 = 0.05f + 0.22f * bassE, A2 = 0.022f + 0.15f * midE, A3 = 0.010f + 0.12f * hiE;
+        const float ph1 = st.time * (1.5f + 2.4f * st.level);
+        const float ph2 = st.time * (3.1f + 3.0f * st.level);
+        const float ph3 = st.time * (5.8f + 4.0f * st.level);
+        constexpr float kTau = 6.2831853f;
+
+        std::array<float, VIZ_WAVE_N> swell{}, kickIn{}, backSwell{};
+        for (size_t i = 0; i < VIZ_WAVE_N; ++i) {
+            float u = static_cast<float>(i) / static_cast<float>(VIZ_WAVE_N - 1);
+            float d = std::fabs(u - 0.5f) * 2.0f;                       // 0 at centre .. 1 at the edges
+            float pos = d * static_cast<float>(VIZ_BANDS - 1);
+            size_t i0 = static_cast<size_t>(pos);
+            size_t i1 = (std::min)(VIZ_BANDS - 1, i0 + 1);
+            float f = pos - static_cast<float>(i0);
+            const auto& side = (u < 0.5f) ? st.left.h : st.right.h;
+            float lvl = side[i0] * (1.0f - f) + side[i1] * f;
+            float fl = flux[i0] * (1.0f - f) + flux[i1] * f;
+            float swim = A1 * std::sin(kTau * 1.3f * u - ph1) + A2 * std::sin(kTau * 3.1f * u + ph2) + A3 * std::sin(kTau * 6.4f * u - ph3);
+            float idle = 0.045f + 0.025f * std::sin(st.time * 0.9f - u * 4.0f);
+            swell[i] = lvl * 0.78f + swim + idle;
+            kickIn[i] = fl;
+            backSwell[i] = (0.14f + 0.50f * st.bass + 0.20f * st.level) * (0.55f + 0.45f * std::sin(st.time * 0.8f + u * 5.0f + 1.3f));
+        }
+        for (size_t i = 0; i < VIZ_WAVE_N; ++i) st.waveV[i] += 9.0f * kickIn[i];
+        VizStepWave(st.waveH, st.waveV, swell, dt, 110.0f, 800.0f, 8.5f);
+        VizStepWave(st.backH, st.backV, backSwell, dt, 26.0f, 520.0f, 4.0f);
+    }
+
+    // ---- sparks ----
+    if (mode == VIZ_SPARKS) {
+        float rate = 2.0f + 8.0f * st.level * st.level + 42.0f * fluxSum / (dt * 60.0f);
+        st.emitAcc += rate * dt;
+        int guard = 0;
+        while (st.emitAcc >= 1.0f && guard++ < 6) {
+            st.emitAcc -= 1.0f;
+            // choose the emitting band: weighted by new energy first, loudness second
+            float total = 0.0f;
+            std::array<float, VIZ_BANDS> wgt{};
+            for (size_t b = 0; b < VIZ_BANDS; ++b) {
+                wgt[b] = flux[b] * 6.0f + 0.10f * in.mono[b] * in.mono[b];
+                total += wgt[b];
+            }
+            if (total < 1e-4f) { st.emitAcc = 0.0f; break; }
+            float pick = VizRand01(st.rng) * total;
+            size_t band = 0;
+            for (size_t b = 0; b < VIZ_BANDS; ++b) { pick -= wgt[b]; if (pick <= 0.0f) { band = b; break; } band = b; }
+            for (auto& p : st.parts) {
+                if (p.on) continue;
+                float e = std::clamp(in.mono[band], 0.0f, 1.0f);
+                p.on = true;
+                p.x = (static_cast<float>(band) + VizRand01(st.rng)) / static_cast<float>(VIZ_BANDS);
+                p.y = 1.04f;
+                p.vx = (VizRand01(st.rng) - 0.5f) * 0.10f;
+                p.vy = -(0.50f + 0.80f * e + 0.25f * VizRand01(st.rng));
+                p.age = 0.0f;
+                p.life = 0.80f + 0.65f * VizRand01(st.rng);
+                p.r = 1.1f + 1.3f * VizRand01(st.rng) + 0.9f * e;
+                break;
+            }
+        }
+        const float drag = std::exp(-1.25f * dt);
+        for (size_t i = 0; i < st.parts.size(); ++i) {
+            auto& p = st.parts[i];
+            if (!p.on) continue;
+            p.age += dt;
+            if (p.age >= p.life || p.y < -0.06f) { p.on = false; continue; }
+            float sway = std::sin(st.time * 2.4f + p.y * 6.0f + static_cast<float>(i) * 1.7f);
+            p.vx += sway * 0.10f * dt;
+            p.vy += 0.22f * dt;               // slight gravity so the climb eases off
+            p.vx *= drag;
+            p.vy *= drag;
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            if (p.x < 0.01f) { p.x = 0.01f; p.vx = std::fabs(p.vx); }
+            if (p.x > 0.99f) { p.x = 0.99f; p.vx = -std::fabs(p.vx); }
+        }
+    }
+
+    // ---- live waveform ----
+    if (mode == VIZ_WAVEFORM) {
+        const float k = 1.0f - std::exp(-dt / 0.014f);
+        for (size_t i = 0; i < VIZ_SCOPE_N; ++i) st.scope[i] += (in.scope[i] - st.scope[i]) * k;
+        st.trailT += dt;
+        if (st.trailT >= 0.040f) {
+            st.trailT = 0.0f;
+            st.trail2 = st.trail1;
+            st.trail1 = st.scope;
+        }
+    }
+
+    // ---- aura: bass / mid / treble blobs on springs that drift toward the spectral centroid ----
+    if (mode == VIZ_AURA) {
+        auto avg = [&](size_t a, size_t b) {
+            float s = 0.0f;
+            for (size_t i = a; i < b; ++i) s += st.mono.h[i];
+            return s / static_cast<float>(b - a);
+        };
+        float target[3] = { 0.55f * st.bass + 0.45f * avg(0, 6), avg(6, 14), avg(14, VIZ_BANDS) };
+        float home[3] = { 0.14f, 0.50f, 0.86f };
+        for (int j = 0; j < 3; ++j) {
+            VizStepSpring(st.auraE[j], st.auraEV[j], target[j], 150.0f, 14.0f, dt);
+            float xt = home[j] + (st.centroid - 0.5f) * 0.30f;
+            VizStepSpring(st.auraX[j], st.auraXV[j], xt, 14.0f, 6.5f, dt);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
 // WASAPI Loopback Live Audio Capture (runs ONLY while flyout is open & viz != Off)
 // -----------------------------------------------------------------------------
+double VizClockSeconds() {
+    static const double invFreq = []() {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return 1.0 / static_cast<double>((f.QuadPart > 0) ? f.QuadPart : 1);
+    }();
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    return static_cast<double>(c.QuadPart) * invFreq;
+}
+
 void StopVizCapture() {
     g_app.vizRunning.store(false);
     if (g_app.vizThread.joinable()) {
         g_app.vizThread.join();
     }
     std::lock_guard<std::mutex> lock(g_app.stateMutex);
-    g_app.vizTargetLeft = 0.0f;
-    g_app.vizTargetRight = 0.0f;
-    g_app.vizTargetOverall = 0.0f;
-    g_app.vizTargetBands.fill(0.0f);
-    g_app.vizLeft = 0.0f;
-    g_app.vizRight = 0.0f;
-    g_app.vizOverall = 0.0f;
-    g_app.vizBands.fill(0.0f);
+    g_app.vizIn = VizInput{};
+    g_app.vizSt = VizState{};
 }
 
 void StartVizCapture() {
@@ -638,77 +1473,91 @@ void StartVizCapture() {
             if (SUCCEEDED(audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 400000, 0, pwfx, nullptr)) &&
                 SUCCEEDED(audioClient->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&captureClient)))) {
 
+                // Sample layout of the shared-mode mix (float32 almost always; PCM 16/24/32 handled too)
                 bool isFloat = (pwfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
-                bool isPcm16 = (pwfx->wFormatTag == WAVE_FORMAT_PCM && pwfx->wBitsPerSample == 16);
+                bool isPcm = (pwfx->wFormatTag == WAVE_FORMAT_PCM);
                 if (pwfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && pwfx->cbSize >= 22) {
                     auto* ext = reinterpret_cast<WAVEFORMATEXTENSIBLE*>(pwfx);
                     if (IsEqualGUID(ext->SubFormat, kSubFormatFloat)) isFloat = true;
-                    else if (IsEqualGUID(ext->SubFormat, kSubFormatPcm) && pwfx->wBitsPerSample == 16) isPcm16 = true;
+                    else if (IsEqualGUID(ext->SubFormat, kSubFormatPcm)) isPcm = true;
                 }
+                const UINT32 bits = pwfx->wBitsPerSample;
+                const bool formatOk = pwfx->nChannels >= 1 && pwfx->nBlockAlign >= 1 &&
+                                      ((isFloat && bits == 32) || (isPcm && (bits == 16 || bits == 24 || bits == 32)));
+                const UINT32 bytesPerSample = bits / 8;
+                const size_t stride = pwfx->nBlockAlign;
+                const bool stereo = pwfx->nChannels >= 2;
 
-                if (SUCCEEDED(audioClient->Start())) {
+                auto readSample = [&](const BYTE* p) -> float {
+                    if (isFloat) return *reinterpret_cast<const float*>(p);
+                    if (bits == 16) return static_cast<float>(*reinterpret_cast<const int16_t*>(p)) / 32768.0f;
+                    if (bits == 24) {
+                        int32_t v = static_cast<int32_t>((static_cast<uint32_t>(p[0]) << 8) | (static_cast<uint32_t>(p[1]) << 16) | (static_cast<uint32_t>(p[2]) << 24)) >> 8;
+                        return static_cast<float>(v) / 8388608.0f;
+                    }
+                    return static_cast<float>(*reinterpret_cast<const int32_t*>(p)) / 2147483648.0f;
+                };
+
+                if (formatOk && SUCCEEDED(audioClient->Start())) {
+                    const double rate = static_cast<double>(pwfx->nSamplesPerSec);
+                    VizAnalyzer analyzer;
+                    analyzer.Init(rate);
+                    std::vector<float> bufL;
+                    std::vector<float> bufR;
+
+                    double lastTick = VizClockSeconds();
+                    double lastData = lastTick;
                     while (g_app.vizRunning.load()) {
                         UINT32 packetLen = 0;
                         if (FAILED(captureClient->GetNextPacketSize(&packetLen))) break;
 
-                        float peakL = 0.0f;
-                        float peakR = 0.0f;
-                        std::array<float, VIZ_BANDS> bands{};
-                        bool gotAudio = false;
-
+                        size_t framesGot = 0;
                         while (packetLen > 0 && g_app.vizRunning.load()) {
                             BYTE* data = nullptr;
                             UINT32 numFrames = 0;
                             DWORD flags = 0;
                             if (FAILED(captureClient->GetBuffer(&data, &numFrames, &flags, nullptr, nullptr))) break;
 
-                            if (numFrames > 0 && data && !(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
-                                gotAudio = true;
-                                UINT32 ch = pwfx->nChannels;
-                                for (UINT32 i = 0; i < numFrames; ++i) {
-                                    float sL = 0.0f;
-                                    float sR = 0.0f;
-                                    if (isFloat) {
-                                        auto* fb = reinterpret_cast<float*>(data);
-                                        sL = std::abs(fb[i * ch]);
-                                        sR = (ch >= 2) ? std::abs(fb[i * ch + 1]) : sL;
-                                    } else if (isPcm16) {
-                                        auto* ib = reinterpret_cast<int16_t*>(data);
-                                        sL = std::abs(static_cast<float>(ib[i * ch]) / 32768.0f);
-                                        sR = (ch >= 2) ? std::abs(static_cast<float>(ib[i * ch + 1]) / 32768.0f) : sL;
+                            if (numFrames > 0) {
+                                if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
+                                    analyzer.PushSilence(numFrames);
+                                } else {
+                                    if (bufL.size() < numFrames) {
+                                        bufL.resize(numFrames);
+                                        bufR.resize(numFrames);
                                     }
-                                    if (sL > peakL) peakL = sL;
-                                    if (sR > peakR) peakR = sR;
-                                    size_t bIdx = (static_cast<size_t>(i) * VIZ_BANDS) / (std::max)(1u, numFrames);
-                                    if (bIdx >= VIZ_BANDS) bIdx = VIZ_BANDS - 1;
-                                    float mono = 0.5f * (sL + sR);
-                                    if (mono > bands[bIdx]) bands[bIdx] = mono;
+                                    for (UINT32 i = 0; i < numFrames; ++i) {
+                                        const BYTE* frame = data + static_cast<size_t>(i) * stride;
+                                        float l = readSample(frame);
+                                        bufL[i] = l;
+                                        bufR[i] = stereo ? readSample(frame + bytesPerSample) : l;
+                                    }
+                                    analyzer.Push(bufL.data(), bufR.data(), numFrames);
                                 }
+                                framesGot += numFrames;
                             }
                             captureClient->ReleaseBuffer(numFrames);
                             if (FAILED(captureClient->GetNextPacketSize(&packetLen))) break;
                         }
 
+                        double now = VizClockSeconds();
+                        float dt = static_cast<float>(now - lastTick);
+                        lastTick = now;
+                        if (framesGot > 0) {
+                            lastData = now;
+                        } else if (now - lastData > 0.06) {
+                            // The engine stops delivering packets when nothing is playing:
+                            // keep the analysis window moving with silence so the graph settles to zero.
+                            analyzer.PushSilence(static_cast<size_t>((std::max)(0.0f, dt) * static_cast<float>(rate)));
+                        }
+
+                        VizInput frame;
+                        analyzer.Process(dt, frame);
                         {
                             std::lock_guard<std::mutex> lock(g_app.stateMutex);
-                            if (gotAudio) {
-                                auto shape = [](float x) {
-                                    return std::clamp(std::pow(x, 0.6f) * 1.15f, 0.0f, 1.0f);
-                                };
-                                g_app.vizTargetLeft = shape(peakL);
-                                g_app.vizTargetRight = shape(peakR);
-                                g_app.vizTargetOverall = shape(0.5f * (peakL + peakR));
-                                for (size_t b = 0; b < VIZ_BANDS; ++b) {
-                                    g_app.vizTargetBands[b] = shape(bands[b]);
-                                }
-                            } else {
-                                g_app.vizTargetLeft *= 0.7f;
-                                g_app.vizTargetRight *= 0.7f;
-                                g_app.vizTargetOverall *= 0.7f;
-                                for (size_t b = 0; b < VIZ_BANDS; ++b) g_app.vizTargetBands[b] *= 0.7f;
-                            }
+                            g_app.vizIn = frame;
                         }
-                        Sleep(16);
+                        Sleep(8);
                     }
                     audioClient->Stop();
                 }
@@ -1527,6 +2376,350 @@ void AddRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float w, floa
     path.CloseFigure();
 }
 
+// -----------------------------------------------------------------------------
+// Audio Graph rendering (GDI+). All shapes are driven by VizState (physics output).
+// -----------------------------------------------------------------------------
+inline BYTE VizAlpha(float a) {
+    return static_cast<BYTE>(std::clamp(a, 0.0f, 255.0f));
+}
+
+inline Gdiplus::Color VizColorA(const Gdiplus::Color& c, float a) {
+    return Gdiplus::Color(VizAlpha(a), c.GetR(), c.GetG(), c.GetB());
+}
+
+// One radial glow: centre colour fades linearly to transparent at the rim of the ellipse.
+inline void VizFillGlowLinear(Gdiplus::Graphics& g, float cx, float cy, float rx, float ry, const Gdiplus::Color& c, float centerAlpha) {
+    if (centerAlpha < 0.5f || rx < 1.0f || ry < 1.0f) return;
+    Gdiplus::GraphicsPath gp;
+    gp.AddEllipse(cx - rx, cy - ry, rx * 2.0f, ry * 2.0f);
+    Gdiplus::PathGradientBrush pgb(&gp);
+    pgb.SetCenterColor(VizColorA(c, centerAlpha));
+    Gdiplus::Color rim = VizColorA(c, 0.0f);
+    INT count = 1;
+    pgb.SetSurroundColors(&rim, &count);
+    g.FillPath(&pgb, &gp);
+}
+
+// Soft radial glow: four nested linear glows add up to a smooth, bell-like falloff.
+inline void VizFillGlow(Gdiplus::Graphics& g, float cx, float cy, float rx, float ry, const Gdiplus::Color& c, float centerAlpha) {
+    VizFillGlowLinear(g, cx, cy, rx, ry, c, centerAlpha * 0.30f);
+    VizFillGlowLinear(g, cx, cy, rx * 0.74f, ry * 0.74f, c, centerAlpha * 0.32f);
+    VizFillGlowLinear(g, cx, cy, rx * 0.50f, ry * 0.50f, c, centerAlpha * 0.34f);
+    VizFillGlowLinear(g, cx, cy, rx * 0.27f, ry * 0.27f, c, centerAlpha * 0.36f);
+}
+
+// Spectrum bars along the bottom edge, gravity fall + peak caps.
+inline void VizDrawHorizon(Gdiplus::Graphics& g, const VizState& vz, float w, float h, float s, bool light, const Gdiplus::Color& base, float padX) {
+    const float areaW = w - padX * 2.0f;
+    const float step = areaW / static_cast<float>(VIZ_BANDS);
+    const float barW = (std::max)(2.0f, step * 0.58f);
+    const float maxH = 40.0f * s;
+    const float floorH = 2.0f * s;
+
+    // gradient is anchored to the window so taller bars read brighter near their tips
+    Gdiplus::LinearGradientBrush grad(Gdiplus::PointF(0.0f, h - maxH - floorH - 4.0f * s), Gdiplus::PointF(0.0f, h),
+                                      VizColorA(base, light ? 74.0f : 66.0f), VizColorA(base, light ? 22.0f : 18.0f));
+    grad.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+    Gdiplus::SolidBrush capBrush(VizColorA(base, light ? 120.0f : 108.0f));
+
+    for (size_t i = 0; i < VIZ_BANDS; ++i) {
+        float bh = floorH + std::clamp(vz.mono.h[i], 0.0f, 1.0f) * maxH;
+        float bx = padX + static_cast<float>(i) * step + (step - barW) * 0.5f;
+        float by = h - bh;
+        float br = barW * 0.5f;
+        Gdiplus::GraphicsPath bp;
+        bp.AddArc(bx, by, barW, barW, 180.0f, 180.0f);
+        bp.AddLine(bx + barW, by + br, bx + barW, h);
+        bp.AddLine(bx + barW, h, bx, h);
+        bp.AddLine(bx, h, bx, by + br);
+        bp.CloseFigure();
+        g.FillPath(&grad, &bp);
+
+        float cap = std::clamp(vz.mono.cap[i], 0.0f, 1.0f);
+        if (cap > 0.04f) {
+            float cy = h - (floorH + cap * maxH) - 3.6f * s;
+            Gdiplus::GraphicsPath cp;
+            AddRoundedRect(cp, bx, cy, barW, 2.0f * s, s);
+            g.FillPath(&capBrush, &cp);
+        }
+    }
+}
+
+// One layer of liquid surface: a smooth curve through the simulated column heights.
+inline void VizDrawWaveLayer(Gdiplus::Graphics& g, const std::array<float, VIZ_WAVE_N>& hgt, float w, float h,
+                             float baseY, float amp, float s, const Gdiplus::Color& c,
+                             float fillTop, float fillBot, float rimA, float rimW) {
+    Gdiplus::PointF pts[VIZ_WAVE_N + 2];
+    float minY = baseY;
+    for (size_t i = 0; i < VIZ_WAVE_N; ++i) {
+        float u = static_cast<float>(i) / static_cast<float>(VIZ_WAVE_N - 1);
+        float y = baseY - std::clamp(hgt[i], -0.4f, 1.12f) * amp;
+        minY = (std::min)(minY, y);
+        pts[i] = Gdiplus::PointF(u * w, y);
+    }
+    pts[VIZ_WAVE_N] = Gdiplus::PointF(w, h + 1.0f);
+    pts[VIZ_WAVE_N + 1] = Gdiplus::PointF(0.0f, h + 1.0f);
+
+    Gdiplus::GraphicsPath wp;
+    wp.AddCurve(pts, static_cast<INT>(VIZ_WAVE_N), 0.5f);
+    wp.AddLine(pts[VIZ_WAVE_N - 1], pts[VIZ_WAVE_N]);
+    wp.AddLine(pts[VIZ_WAVE_N], pts[VIZ_WAVE_N + 1]);
+    wp.CloseFigure();
+
+    Gdiplus::LinearGradientBrush grad(Gdiplus::PointF(0.0f, minY - 6.0f * s), Gdiplus::PointF(0.0f, h + 1.0f),
+                                      VizColorA(c, fillTop), VizColorA(c, fillBot));
+    grad.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+    g.FillPath(&grad, &wp);
+    Gdiplus::Pen rim(VizColorA(c, rimA), rimW);
+    g.DrawCurve(&rim, pts, static_cast<INT>(VIZ_WAVE_N), 0.5f);
+}
+
+inline void VizDrawLiquid(Gdiplus::Graphics& g, const VizState& vz, float w, float h, float s, bool light, const Gdiplus::Color& base) {
+    const float baseY = h - 5.0f * s;
+    VizDrawWaveLayer(g, vz.backH, w, h, baseY - 3.0f * s, 24.0f * s, s, base,
+                     light ? 34.0f : 28.0f, light ? 8.0f : 6.0f, light ? 48.0f : 42.0f, 1.0f * s);
+    VizDrawWaveLayer(g, vz.waveH, w, h, baseY, 28.0f * s, s, base,
+                     light ? 70.0f : 62.0f, light ? 16.0f : 11.0f, light ? 140.0f : 130.0f, 1.7f * s);
+}
+
+// Stereo spectrum mirrored around the slider track: bass at the centre, treble toward the edges.
+inline void VizDrawMirror(Gdiplus::Graphics& g, const VizState& vz, float w, float s, bool light, const Gdiplus::Color& base, float padX) {
+    const float midX = w * 0.5f;
+    const float midY = (TRACK_Y + TRACK_H * 0.5f) * s;
+    const float gap = 3.0f * s;
+    const float usable = (w * 0.5f - padX) - gap;
+    const float step = usable / static_cast<float>(VIZ_BANDS);
+    const float barW = (std::max)(2.0f, step * 0.54f);
+    const float maxHalf = 17.5f * s;
+    const float floorH = 1.6f * s;
+
+    const Gdiplus::Color cols[3] = { VizColorA(base, light ? 84.0f : 76.0f), VizColorA(base, light ? 34.0f : 28.0f), VizColorA(base, light ? 84.0f : 76.0f) };
+    Gdiplus::REAL pos[3] = { 0.0f, 0.5f, 1.0f };
+    Gdiplus::LinearGradientBrush grad(Gdiplus::PointF(0.0f, midY - maxHalf - floorH - 4.0f * s), Gdiplus::PointF(0.0f, midY + maxHalf + floorH + 4.0f * s),
+                                      cols[0], cols[2]);
+    grad.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+    grad.SetInterpolationColors(cols, pos, 3);
+    Gdiplus::SolidBrush capBrush(VizColorA(base, light ? 130.0f : 116.0f));
+
+    for (int side = 0; side < 2; ++side) {
+        const auto& bars = (side == 0) ? vz.left : vz.right;
+        for (size_t i = 0; i < VIZ_BANDS; ++i) {
+            float half = floorH + std::clamp(bars.h[i], 0.0f, 1.0f) * maxHalf;
+            float bx = (side == 0)
+                ? (midX - gap - static_cast<float>(i + 1) * step + (step - barW) * 0.5f)
+                : (midX + gap + static_cast<float>(i) * step + (step - barW) * 0.5f);
+            Gdiplus::GraphicsPath mp;
+            AddRoundedRect(mp, bx, midY - half, barW, half * 2.0f, (std::min)(barW * 0.5f, half));
+            g.FillPath(&grad, &mp);
+
+            float cap = std::clamp(bars.cap[i], 0.0f, 1.0f);
+            if (cap > 0.05f) {
+                float off = floorH + cap * maxHalf + 2.8f * s;
+                Gdiplus::GraphicsPath cu, cd;
+                AddRoundedRect(cu, bx, midY - off - 1.8f * s, barW, 1.8f * s, 0.9f * s);
+                AddRoundedRect(cd, bx, midY + off, barW, 1.8f * s, 0.9f * s);
+                g.FillPath(&capBrush, &cu);
+                g.FillPath(&capBrush, &cd);
+            }
+        }
+    }
+}
+
+// Smoothly interpolated spectrum lookup (position in band units).
+inline float VizSampleBands(const std::array<float, VIZ_BANDS>& a, float pos) {
+    pos = std::clamp(pos, 0.0f, static_cast<float>(VIZ_BANDS - 1));
+    size_t i0 = static_cast<size_t>(pos);
+    size_t i1 = (std::min)(VIZ_BANDS - 1, i0 + 1);
+    float f = pos - static_cast<float>(i0);
+    f = f * f * (3.0f - 2.0f * f);
+    return a[i0] * (1.0f - f) + a[i1] * f;
+}
+
+// Left / right edge glow. Each edge shows that channel's spectrum as a soft light curtain
+// (bass at the bottom, treble at the top); rows are snapped to whole pixels so they tile without seams.
+inline void VizDrawEdgeSide(Gdiplus::Graphics& g, const VizState::Bars& bars, bool leftSide, float w, float h, float gw,
+                            const Gdiplus::Color& c, float aMax) {
+    constexpr int kRows = 40;
+    std::array<float, VIZ_BANDS> sm{};
+    for (size_t i = 0; i < VIZ_BANDS; ++i) {
+        float a0 = bars.h[(i == 0) ? 0 : i - 1], a1 = bars.h[i], a2 = bars.h[(i + 1 >= VIZ_BANDS) ? VIZ_BANDS - 1 : i + 1];
+        sm[i] = 0.25f * a0 + 0.5f * a1 + 0.25f * a2;
+    }
+    const float edge = leftSide ? 0.0f : w;
+    const float dir = leftSide ? 1.0f : -1.0f;
+    Gdiplus::REAL pos[3] = { 0.0f, 0.38f, 1.0f };
+    for (int r = 0; r < kRows; ++r) {
+        float y0 = std::floor(h * static_cast<float>(r) / static_cast<float>(kRows) + 0.5f);
+        float y1 = std::floor(h * static_cast<float>(r + 1) / static_cast<float>(kRows) + 0.5f);
+        float yc = (static_cast<float>(r) + 0.5f) / static_cast<float>(kRows);
+        float v = std::clamp(VizSampleBands(sm, (1.0f - yc) * static_cast<float>(VIZ_BANDS - 1)), 0.0f, 1.0f);
+        if (v < 0.03f || y1 <= y0) continue;
+        float tip = edge + dir * gw * v;
+        float a = aMax * (0.30f + 0.70f * v);
+        const Gdiplus::Color cols[3] = { VizColorA(c, a), VizColorA(c, a * 0.5f), VizColorA(c, 0.0f) };
+        Gdiplus::LinearGradientBrush br(Gdiplus::PointF(edge, 0.0f), Gdiplus::PointF(tip, 0.0f), cols[0], cols[2]);
+        br.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+        br.SetInterpolationColors(cols, pos, 3);
+        float x0 = (std::min)(edge, tip);
+        float x1 = (std::max)(edge, tip);
+        g.FillRectangle(&br, x0, y0, x1 - x0, y1 - y0);
+    }
+}
+
+inline void VizDrawEdges(Gdiplus::Graphics& g, const VizState& vz, float w, float h, float s, bool light, const Gdiplus::Color& base) {
+    const float gw = 32.0f * s;
+    const float aMax = light ? 104.0f : 112.0f;
+    VizDrawEdgeSide(g, vz.left, true, w, h, gw, base, aMax);
+    VizDrawEdgeSide(g, vz.right, false, w, h, gw, base, aMax);
+}
+
+// Sparks launched from the frequencies that are actually active.
+inline void VizDrawSparks(Gdiplus::Graphics& g, const VizState& vz, float w, float h, float s, bool light, const Gdiplus::Color& base, float padX) {
+    const float top = 38.0f * s;
+    const float span = h - 44.0f * s;
+    const float lv = std::clamp(vz.level, 0.0f, 1.0f);
+    for (const auto& p : vz.parts) {
+        if (!p.on) continue;
+        float t = std::clamp(p.age / p.life, 0.0f, 1.0f);
+        float fadeIn = std::clamp(t / 0.12f, 0.0f, 1.0f);
+        float fade = fadeIn * fadeIn * (3.0f - 2.0f * fadeIn) * std::pow(1.0f - t, 1.3f);
+        float a = fade * ((light ? 100.0f : 92.0f) + 70.0f * lv);
+        if (a < 2.0f) continue;
+        float px = padX + p.x * (w - padX * 2.0f);
+        float py = top + p.y * span;
+        float pr = p.r * (0.85f + 0.35f * lv) * s;
+        Gdiplus::SolidBrush halo(VizColorA(base, a * 0.17f));
+        g.FillEllipse(&halo, px - pr * 2.2f, py - pr * 2.2f, pr * 4.4f, pr * 4.4f);
+        Gdiplus::SolidBrush core(VizColorA(base, a));
+        g.FillEllipse(&core, px - pr, py - pr, pr * 2.0f, pr * 2.0f);
+    }
+}
+
+// Oscilloscope: the real waveform with phosphor afterglow.
+inline void VizDrawScope(Gdiplus::Graphics& g, const VizState& vz, float w, float h, float s, bool light, const Gdiplus::Color& base) {
+    const float y0 = h - 17.0f * s;
+    const float amp = 15.0f * s;
+    Gdiplus::PointF pts[VIZ_SCOPE_N];
+    auto build = [&](const std::array<float, VIZ_SCOPE_N>& sig) {
+        for (size_t i = 0; i < VIZ_SCOPE_N; ++i) {
+            float u = static_cast<float>(i) / static_cast<float>(VIZ_SCOPE_N - 1);
+            float taper = std::pow((std::max)(0.0f, std::sin(3.14159265f * u)), 0.7f);
+            pts[i] = Gdiplus::PointF(u * w, y0 - std::clamp(sig[i], -1.2f, 1.2f) * amp * taper);
+        }
+    };
+    auto stroke = [&](float alpha, float width) {
+        Gdiplus::Pen pen(VizColorA(base, alpha), width);
+        pen.SetLineJoin(Gdiplus::LineJoinRound);
+        g.DrawCurve(&pen, pts, static_cast<INT>(VIZ_SCOPE_N), 0.5f);
+    };
+
+    Gdiplus::Pen centre(VizColorA(base, light ? 30.0f : 22.0f), 1.0f);
+    g.DrawLine(&centre, 0.0f, y0, w, y0);
+
+    build(vz.trail2);
+    stroke(light ? 30.0f : 24.0f, 1.2f * s);
+    build(vz.trail1);
+    stroke(light ? 52.0f : 44.0f, 1.3f * s);
+
+    build(vz.scope);
+    Gdiplus::GraphicsPath area;
+    area.AddCurve(pts, static_cast<INT>(VIZ_SCOPE_N), 0.5f);
+    area.CloseFigure();
+    Gdiplus::SolidBrush fill(VizColorA(base, light ? 34.0f : 28.0f));
+    g.FillPath(&fill, &area);
+    stroke(light ? 46.0f : 40.0f, 3.6f * s);
+    stroke(light ? 190.0f : 176.0f, 1.4f * s);
+}
+
+// Ambient light: bass / mid / treble blobs that swell on springs and lean toward the spectral centroid.
+inline void VizDrawAura(Gdiplus::Graphics& g, const VizState& vz, float w, float h, float s, bool light, const Gdiplus::Color& base) {
+    const float kickPulse = std::clamp(vz.kick, 0.0f, 1.3f);
+    for (int pass = 0; pass < 3; ++pass) {
+        int j = 2 - pass;   // treble first, bass last (on top)
+        float e = std::clamp(vz.auraE[static_cast<size_t>(j)], 0.0f, 1.2f);
+        float cx = std::clamp(vz.auraX[static_cast<size_t>(j)], -0.1f, 1.1f) * w;
+        float cy = h - 4.0f * s;
+        float swell = e + ((j == 0) ? 0.55f * kickPulse : 0.0f);
+        float rx = (92.0f + 84.0f * swell) * s;
+        float ry = (56.0f + 48.0f * swell) * s;
+        float a = ((light ? 26.0f : 22.0f) + (light ? 120.0f : 112.0f) * std::clamp(swell, 0.0f, 1.1f));
+        VizFillGlow(g, cx, cy, rx, ry, base, a);
+    }
+}
+
+inline void VizDrawBackdrop(Gdiplus::Graphics& g, int mode, const VizState& vz, float w, float h, float s, bool light, const Gdiplus::Color& base, float padX) {
+    switch (mode) {
+        case VIZ_HORIZON:      VizDrawHorizon(g, vz, w, h, s, light, base, padX); break;
+        case VIZ_LIQUID_WAVE:  VizDrawLiquid(g, vz, w, h, s, light, base); break;
+        case VIZ_MIRROR_WAVE:  VizDrawMirror(g, vz, w, s, light, base, padX); break;
+        case VIZ_EDGE_GLOW:    VizDrawEdges(g, vz, w, h, s, light, base); break;
+        case VIZ_SPARKS:       VizDrawSparks(g, vz, w, h, s, light, base, padX); break;
+        case VIZ_WAVEFORM:     VizDrawScope(g, vz, w, h, s, light, base); break;
+        case VIZ_AURA:         VizDrawAura(g, vz, w, h, s, light, base); break;
+        default: break;
+    }
+}
+
+// Stereo level meter living inside the slider track (grows outward from the centre mark).
+inline void VizDrawTrackMeter(Gdiplus::Graphics& g, const VizState& vz, const Gdiplus::GraphicsPath& trackPath,
+                              float trackY, float trackH, float usableMid, float halfSpan, float s, bool light, const Gdiplus::Color& base) {
+    if (vz.lvlL < 0.01f && vz.lvlR < 0.01f && vz.holdL < 0.03f && vz.holdR < 0.03f) return;
+    g.SetClip(&trackPath);
+    const float aMax = light ? 118.0f : 128.0f;
+    Gdiplus::REAL pos[4] = { 0.0f, 0.60f, 0.90f, 1.0f };
+    const Gdiplus::Color cols[4] = { VizColorA(base, aMax * 0.40f), VizColorA(base, aMax * 0.74f), VizColorA(base, aMax), VizColorA(base, 0.0f) };
+
+    for (int side = 0; side < 2; ++side) {
+        const float dir = (side == 0) ? -1.0f : 1.0f;
+        const float lvl = std::clamp((side == 0) ? vz.lvlL : vz.lvlR, 0.0f, 1.0f);
+        const float hold = std::clamp((side == 0) ? vz.holdL : vz.holdR, 0.0f, 1.0f);
+        if (lvl > 0.01f) {
+            float tip = usableMid + dir * halfSpan * lvl;
+            Gdiplus::LinearGradientBrush br(Gdiplus::PointF(usableMid, 0.0f), Gdiplus::PointF(tip, 0.0f), cols[0], cols[3]);
+            br.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+            br.SetInterpolationColors(cols, pos, 4);
+            float x0 = (std::min)(usableMid, tip);
+            float x1 = (std::max)(usableMid, tip);
+            g.FillRectangle(&br, x0, trackY, x1 - x0, trackH);
+        }
+        if (hold > 0.04f) {
+            float hx = usableMid + dir * halfSpan * hold;
+            Gdiplus::Pen pen(VizColorA(base, light ? 205.0f : 220.0f), 1.7f * s);
+            pen.SetStartCap(Gdiplus::LineCapRound);
+            pen.SetEndCap(Gdiplus::LineCapRound);
+            g.DrawLine(&pen, hx, trackY + 3.2f * s, hx, trackY + trackH - 3.2f * s);
+        }
+    }
+    g.ResetClip();
+}
+
+// Thumb halo: bloom + ring on a bass-driven spring, plus ripples that leave on every detected kick.
+inline void VizDrawThumbHalo(Gdiplus::Graphics& g, const VizState& vz, float thumbX, float cy, float thumbR, float s, bool light, const Gdiplus::Color& base) {
+    const float k = std::clamp(vz.kick, 0.0f, 1.4f);
+    const float lv = std::clamp(vz.level, 0.0f, 1.0f);
+    bool anyRipple = false;
+    for (const auto& rp : vz.ripples) anyRipple = anyRipple || rp.on;
+    if (k < 0.02f && lv < 0.02f && !anyRipple) return;
+
+    const float glowR = thumbR + (7.0f + 15.0f * k) * s;
+    VizFillGlow(g, thumbX, cy, glowR, glowR, base, (light ? 78.0f : 88.0f) * std::clamp(0.20f + k, 0.0f, 1.2f));
+
+    const float ringR = thumbR + (2.8f + 8.5f * k) * s;
+    Gdiplus::Pen ring(VizColorA(base, std::clamp((0.25f + 0.75f * k) * (light ? 125.0f : 135.0f), 0.0f, 160.0f)), (1.6f + 1.1f * k) * s);
+    g.DrawEllipse(&ring, thumbX - ringR, cy - ringR, ringR * 2.0f, ringR * 2.0f);
+
+    for (const auto& rp : vz.ripples) {
+        if (!rp.on) continue;
+        float t = std::clamp(rp.age / rp.life, 0.0f, 1.0f);
+        float e = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+        float rr = thumbR + (4.0f + 22.0f * (0.55f + 0.45f * rp.str) * e) * s;
+        float a = (light ? 150.0f : 165.0f) * rp.str * (1.0f - t) * (1.0f - t);
+        if (a < 2.0f) continue;
+        Gdiplus::Pen rpen(VizColorA(base, a), (2.0f - 1.2f * t) * s);
+        g.DrawEllipse(&rpen, thumbX - rr, cy - rr, rr * 2.0f, rr * 2.0f);
+    }
+}
+
 void PaintFlyout(HWND hwnd) {
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(hwnd, &ps);
@@ -1577,8 +2770,7 @@ void PaintFlyout(HWND hwnd) {
         float slashProg = 0.0f;
         bool animating = false;
         ULONGLONG animStart = 0;
-        float vLeft = 0.0f, vRight = 0.0f, vOverall = 0.0f;
-        std::array<float, VIZ_BANDS> vBands{};
+        VizState vz;
         {
             std::lock_guard<std::mutex> lock(g_app.stateMutex);
             devName = g_app.currentDeviceName;
@@ -1592,37 +2784,13 @@ void PaintFlyout(HWND hwnd) {
             slashProg = g_app.slashProgress;
             animating = g_app.hpAnimating;
             animStart = g_app.hpAnimStartTick;
-            vLeft = g_app.vizLeft;
-            vRight = g_app.vizRight;
-            vOverall = g_app.vizOverall;
-            vBands = g_app.vizBands;
+            vz = g_app.vizSt;
         }
 
         float padX = PAD_X * s;
 
-        // Viz Mode 1: Subtle Background Horizon behind the lower card
-        if (vizMode == VIZ_HORIZON) {
-            float areaW = static_cast<float>(w) - padX * 2.0f;
-            float step = areaW / static_cast<float>(VIZ_BANDS);
-            float barW = (std::max)(2.0f, step * 0.56f);
-            float maxH = 38.0f * s;
-            BYTE alpha = light ? 42 : 34;
-            Gdiplus::Color barBase = LerpColor(cRingAct, cRingByp, bypassT);
-            Gdiplus::SolidBrush barBrush(Gdiplus::Color(alpha, barBase.GetR(), barBase.GetG(), barBase.GetB()));
-
-            for (size_t i = 0; i < VIZ_BANDS; ++i) {
-                float bh = (2.0f * s) + vBands[i] * maxH;
-                float bx = padX + static_cast<float>(i) * step + (step - barW) * 0.5f;
-                float by = static_cast<float>(h) - bh;
-                Gdiplus::GraphicsPath bp;
-                float br = barW * 0.5f;
-                bp.AddArc(bx, by, barW, barW, 180, 180);
-                bp.AddLine(bx + barW, by + br, bx + barW, static_cast<float>(h));
-                bp.AddLine(bx, static_cast<float>(h), bx, by + br);
-                bp.CloseFigure();
-                g.FillPath(&barBrush, &bp);
-            }
-        }
+        VizDrawBackdrop(g, vizMode, vz, static_cast<float>(w), static_cast<float>(h), s, light,
+                        LerpColor(cRingAct, cRingByp, bypassT), padX);
 
         Gdiplus::Pen borderPen(cBorder, 1.0f);
         g.DrawRectangle(&borderPen, 0.5f, 0.5f, static_cast<float>(w) - 1.0f, static_cast<float>(h) - 1.0f);
@@ -1740,26 +2908,10 @@ void PaintFlyout(HWND hwnd) {
         float usableRight = trackRight - capR;
         float usableMid = (usableLeft + usableRight) * 0.5f;
 
-        // Viz Mode 2: Inside-the-track L/R Glow radiating from center
-        if (vizMode == VIZ_TRACK_GLOW && (vLeft > 0.01f || vRight > 0.01f)) {
-            g.SetClip(&trackPath);
-            Gdiplus::Color glowClr = LerpColor(cRingAct, cRingByp, bypassT);
-            BYTE glowAlpha = light ? 110 : 120;
-            Gdiplus::Color cStrong(glowAlpha, glowClr.GetR(), glowClr.GetG(), glowClr.GetB());
-            Gdiplus::Color cFade(0, glowClr.GetR(), glowClr.GetG(), glowClr.GetB());
-
-            float halfSpan = usableMid - trackLeft;
-            if (vLeft > 0.01f) {
-                float lx = usableMid - halfSpan * vLeft;
-                Gdiplus::LinearGradientBrush lGrad(Gdiplus::PointF(usableMid, centerY), Gdiplus::PointF(lx, centerY), cStrong, cFade);
-                g.FillRectangle(&lGrad, lx, trackY, usableMid - lx, trackH);
-            }
-            if (vRight > 0.01f) {
-                float rx = usableMid + halfSpan * vRight;
-                Gdiplus::LinearGradientBrush rGrad(Gdiplus::PointF(usableMid, centerY), Gdiplus::PointF(rx, centerY), cStrong, cFade);
-                g.FillRectangle(&rGrad, usableMid, trackY, rx - usableMid, trackH);
-            }
-            g.ResetClip();
+        // Viz Mode 2: Inside-the-track L/R meter radiating from center
+        if (vizMode == VIZ_TRACK_GLOW) {
+            VizDrawTrackMeter(g, vz, trackPath, trackY, trackH, usableMid, usableMid - trackLeft, s, light,
+                              LerpColor(cRingAct, cRingByp, bypassT));
         }
 
         Gdiplus::SolidBrush dotBrush(LerpColor(cDotAct, cDotByp, bypassT));
@@ -1772,13 +2924,9 @@ void PaintFlyout(HWND hwnd) {
         float thumbX = usableLeft + norm * (usableRight - usableLeft);
         float thumbR = (THUMB_R + 1.8f * thumbSwell) * s;
 
-        // Viz Mode 3: Subtle Thumb Beat Halo
-        if (vizMode == VIZ_THUMB_HALO && vOverall > 0.02f) {
-            Gdiplus::Color haloClr = LerpColor(cRingAct, cRingByp, bypassT);
-            float haloR = thumbR + (3.0f + 9.0f * vOverall) * s;
-            int haloAlpha = static_cast<int>(std::clamp(vOverall * 85.0f, 0.0f, 85.0f));
-            Gdiplus::Pen haloPen(Gdiplus::Color(haloAlpha, haloClr.GetR(), haloClr.GetG(), haloClr.GetB()), 2.0f * s);
-            g.DrawEllipse(&haloPen, thumbX - haloR, centerY - haloR, haloR * 2.0f, haloR * 2.0f);
+        // Viz Mode 3: Thumb Beat Halo
+        if (vizMode == VIZ_THUMB_HALO) {
+            VizDrawThumbHalo(g, vz, thumbX, centerY, thumbR, s, light, LerpColor(cRingAct, cRingByp, bypassT));
         }
 
         Gdiplus::SolidBrush thumbFill(cBg);
@@ -1933,8 +3081,14 @@ void ToggleBypass(HWND hwnd) {
         g_app.bypassed = !g_app.bypassed;
         nowBypassed = g_app.bypassed;
         savedBal = g_app.balance;
-        g_app.hpAnimating = true;
-        g_app.hpAnimStartTick = GetTickCount64();
+        if (hwnd && IsWindowVisible(hwnd)) {
+            g_app.hpAnimating = true;
+            g_app.hpAnimStartTick = GetTickCount64();
+        } else {
+            g_app.hpAnimating = false;
+            g_app.slashProgress = nowBypassed ? 1.0f : 0.0f;
+            g_app.bypassVisual = nowBypassed ? 1.0f : 0.0f;
+        }
     }
 
     ApplyBalanceToAllSessions(nowBypassed ? 0 : savedBal);
@@ -1942,7 +3096,7 @@ void ToggleBypass(HWND hwnd) {
     if (g_app.tipHwnd && IsWindowVisible(g_app.tipHwnd)) {
         InvalidateRect(g_app.tipHwnd, nullptr, FALSE);
     }
-    if (hwnd) {
+    if (hwnd && IsWindowVisible(hwnd)) {
         EnsureUiAnimTimer();
         InvalidateRect(hwnd, nullptr, FALSE);
     }
@@ -2161,6 +3315,63 @@ void CloseNoticePopup() {
     }
 }
 
+bool ReadRegString(HKEY root, const wchar_t* subKey, const wchar_t* valName, std::wstring& out);
+bool IsRunningFromInstalledLocation(bool& outAllUsers);
+
+std::string UrlEncodeUtf8(const std::string& s) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() * 2);
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out += static_cast<char>(c);
+        } else if (c == ' ') {
+            out += "%20";
+        } else {
+            out += '%';
+            out += hex[(c >> 4) & 0xF];
+            out += hex[c & 0xF];
+        }
+    }
+    return out;
+}
+
+std::wstring GetWindowsBuildInfo() {
+    std::wstring ver, build;
+    ReadRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"DisplayVersion", ver);
+    ReadRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"CurrentBuildNumber", build);
+    if (ver.empty() && build.empty()) return L"Windows";
+    if (!ver.empty() && !build.empty()) return L"Windows (" + ver + L", build " + build + L")";
+    return L"Windows (build " + (build.empty() ? ver : build) + L")";
+}
+
+void OpenGitHubRepo() {
+    std::wstring url = std::wstring(L"https://github.com/") + kGithubOwner + L"/" + kGithubRepo;
+    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void OpenFeedbackIssue() {
+    std::wstring devName;
+    {
+        std::lock_guard<std::mutex> lock(g_app.stateMutex);
+        devName = g_app.currentDeviceName;
+    }
+    std::wstring winStr = GetWindowsBuildInfo();
+
+    std::string bodyUtf8 = WideToUtf8(
+        std::wstring(L"**Describe the issue or suggestion:**\n\n\n---\n") +
+        L"**App Version:** v" + kAppVersion + L"\n" +
+        L"**OS:** " + winStr + L"\n" +
+        L"**Audio Device:** " + devName + L"\n"
+    );
+    std::string titleUtf8 = "[Feedback] ";
+    std::string fullUrl = "https://github.com/" + WideToUtf8(kGithubOwner) + "/" + WideToUtf8(kGithubRepo) +
+                          "/issues/new?title=" + UrlEncodeUtf8(titleUtf8) + "&body=" + UrlEncodeUtf8(bodyUtf8);
+    std::wstring wUrl = Utf8ToWide(fullUrl);
+    ShellExecuteW(nullptr, L"open", wUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 void ShowTrayContextMenu() {
     POINT pt{};
     GetCursorPos(&pt);
@@ -2180,19 +3391,28 @@ void ShowTrayContextMenu() {
     AppendMenuW(vizMenu, MF_STRING | ((curViz == VIZ_HORIZON) ? MF_CHECKED : MF_UNCHECKED), ID_MENU_VIZ_HORIZON, L"Background Horizon");
     AppendMenuW(vizMenu, MF_STRING | ((curViz == VIZ_TRACK_GLOW) ? MF_CHECKED : MF_UNCHECKED), ID_MENU_VIZ_TRACK, L"Track L/R Glow");
     AppendMenuW(vizMenu, MF_STRING | ((curViz == VIZ_THUMB_HALO) ? MF_CHECKED : MF_UNCHECKED), ID_MENU_VIZ_HALO, L"Thumb Beat Halo");
+    AppendMenuW(vizMenu, MF_STRING | ((curViz == VIZ_LIQUID_WAVE) ? MF_CHECKED : MF_UNCHECKED), ID_MENU_VIZ_WAVE, L"Liquid Wave");
+    AppendMenuW(vizMenu, MF_STRING | ((curViz == VIZ_MIRROR_WAVE) ? MF_CHECKED : MF_UNCHECKED), ID_MENU_VIZ_MIRROR, L"Mirror Spectrum");
+    AppendMenuW(vizMenu, MF_STRING | ((curViz == VIZ_EDGE_GLOW) ? MF_CHECKED : MF_UNCHECKED), ID_MENU_VIZ_EDGE, L"Left / Right Edge Glow");
+    AppendMenuW(vizMenu, MF_STRING | ((curViz == VIZ_SPARKS) ? MF_CHECKED : MF_UNCHECKED), ID_MENU_VIZ_SPARKS, L"Floating Sparks");
+    AppendMenuW(vizMenu, MF_STRING | ((curViz == VIZ_WAVEFORM) ? MF_CHECKED : MF_UNCHECKED), ID_MENU_VIZ_SCOPE, L"Live Waveform");
+    AppendMenuW(vizMenu, MF_STRING | ((curViz == VIZ_AURA) ? MF_CHECKED : MF_UNCHECKED), ID_MENU_VIZ_AURA, L"Frequency Aura");
 
     HMENU menu = CreatePopupMenu();
+    std::wstring verHdr = std::wstring(L"Sound Balance v") + kAppVersion;
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_MENU_VERSION_HDR, verHdr.c_str());
     if (hasUpd) {
         std::wstring updLabel = L"Update available (" + latestVer + L")...";
         AppendMenuW(menu, MF_STRING, ID_MENU_UPDATE, updLabel.c_str());
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    }
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(vizMenu), L"Audio Graph");
-    AppendMenuW(menu, MF_STRING | (IsStartupEnabled() ? MF_CHECKED : MF_UNCHECKED), ID_MENU_STARTUP, L"Start with Windows");
-    if (!hasUpd) {
+    } else {
         AppendMenuW(menu, MF_STRING, ID_MENU_UPDATE, L"Check for Updates");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(vizMenu), L"Audio Graph");
+    AppendMenuW(menu, MF_STRING | (IsStartupEnabled() ? MF_CHECKED : MF_UNCHECKED), ID_MENU_STARTUP, L"Start with Windows");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_MENU_FEEDBACK, L"Send Feedback...");
+    AppendMenuW(menu, MF_STRING, ID_MENU_ABOUT, L"About (GitHub)");
     AppendMenuW(menu, MF_STRING, ID_MENU_EXIT, L"Exit");
 
     SetForegroundWindow(g_app.hostHwnd);
@@ -2200,7 +3420,7 @@ void ShowTrayContextMenu() {
     PostMessageW(g_app.hostHwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
 
-    if (cmd >= ID_MENU_VIZ_OFF && cmd <= ID_MENU_VIZ_HALO) {
+    if (cmd >= ID_MENU_VIZ_OFF && cmd <= ID_MENU_VIZ_AURA) {
         int newMode = static_cast<int>(cmd - ID_MENU_VIZ_OFF);
         {
             std::lock_guard<std::mutex> lock(g_app.stateMutex);
@@ -2220,6 +3440,10 @@ void ShowTrayContextMenu() {
         } else {
             StartUpdateCheck(true);
         }
+    } else if (cmd == ID_MENU_FEEDBACK) {
+        OpenFeedbackIssue();
+    } else if (cmd == ID_MENU_ABOUT) {
+        OpenGitHubRepo();
     } else if (cmd == ID_MENU_EXIT) {
         g_app.shuttingDown.store(true);
         StopTestTone();
@@ -2233,6 +3457,7 @@ void ShowTrayContextMenu() {
 // -----------------------------------------------------------------------------
 // Window Procedures
 // -----------------------------------------------------------------------------
+
 LRESULT CALLBACK TipWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_PAINT) {
         PaintTipWindow(hwnd);
@@ -2379,18 +3604,13 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         }
                     }
 
-                    // Smooth audio visualizer attack/decay
+                    // Audio graph physics (advanced with the real elapsed time)
                     if (g_app.vizMode != VIZ_OFF && g_app.vizRunning.load()) {
-                        auto smoothStep = [](float cur, float tgt) {
-                            float k = (tgt > cur) ? 0.45f : 0.14f;
-                            return cur + (tgt - cur) * k;
-                        };
-                        g_app.vizLeft = smoothStep(g_app.vizLeft, g_app.vizTargetLeft);
-                        g_app.vizRight = smoothStep(g_app.vizRight, g_app.vizTargetRight);
-                        g_app.vizOverall = smoothStep(g_app.vizOverall, g_app.vizTargetOverall);
-                        for (size_t b = 0; b < VIZ_BANDS; ++b) {
-                            g_app.vizBands[b] = smoothStep(g_app.vizBands[b], g_app.vizTargetBands[b]);
-                        }
+                        double nowSec = VizClockSeconds();
+                        float dt = g_app.vizSt.primed ? static_cast<float>(nowSec - g_app.vizSt.lastTime) : (1.0f / 60.0f);
+                        g_app.vizSt.lastTime = nowSec;
+                        g_app.vizSt.primed = true;
+                        VizStep(g_app.vizSt, g_app.vizIn, g_app.vizMode, dt);
                         keepRunning = true;
                     }
                 }
@@ -2712,13 +3932,55 @@ bool ReadRegString(HKEY root, const wchar_t* subKey, const wchar_t* valName, std
     return ok;
 }
 
+void RegisterWindowsUninstaller(const std::wstring& exePath, bool allUsers) {
+    HKEY root = allUsers ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(root, kUninstallRegPath, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        if (allUsers) {
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, kUninstallRegPath, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) return;
+        } else {
+            return;
+        }
+    }
+    auto setStr = [&](const wchar_t* name, const std::wstring& val) {
+        RegSetValueExW(hKey, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(val.c_str()),
+                       static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t)));
+    };
+    auto setDword = [&](const wchar_t* name, DWORD val) {
+        RegSetValueExW(hKey, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+    };
+
+    DWORD sizeKb = 450;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(exePath.c_str(), GetFileExInfoStandard, &fad)) {
+        ULONGLONG bytes = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        sizeKb = static_cast<DWORD>((std::max)(1ULL, bytes / 1024ULL));
+    }
+
+    setStr(L"DisplayName", L"Sound Balance");
+    setStr(L"DisplayVersion", kAppVersion);
+    setStr(L"Publisher", L"SoundBalance");
+    setStr(L"DisplayIcon", exePath + L",0");
+    setStr(L"InstallLocation", GetParentDir(exePath));
+    setStr(L"UninstallString", L"\"" + exePath + L"\" --uninstall");
+    setStr(L"URLInfoAbout", L"https://github.com/tyrooooooo/SoundBalance");
+    setDword(L"NoModify", 1);
+    setDword(L"NoRepair", 1);
+    setDword(L"EstimatedSize", sizeKb);
+    RegCloseKey(hKey);
+}
+
 void WriteInstallRecord(const std::wstring& exePath, bool allUsers) {
     HKEY root = allUsers ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
     HKEY hKey = nullptr;
     if (RegCreateKeyExW(root, kAppRegPath, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
         if (allUsers) {
-            if (RegCreateKeyExW(HKEY_CURRENT_USER, kAppRegPath, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) return;
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, kAppRegPath, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+                RegisterWindowsUninstaller(exePath, allUsers);
+                return;
+            }
         } else {
+            RegisterWindowsUninstaller(exePath, allUsers);
             return;
         }
     }
@@ -2730,6 +3992,8 @@ void WriteInstallRecord(const std::wstring& exePath, bool allUsers) {
     setStr(L"InstallScope", allUsers ? L"all" : L"user");
     setStr(L"Version", kAppVersion);
     RegCloseKey(hKey);
+
+    RegisterWindowsUninstaller(exePath, allUsers);
 }
 
 bool ReadInstallRecord(std::wstring& outExePath, bool& outAllUsers, std::wstring& outVersion) {
@@ -2910,11 +4174,11 @@ std::wstring BrowseForFolder(HWND owner, const std::wstring& initial) {
 // First-Run Setup / Manual Update Dialog (Windows 11 Theme-Aware)
 // -----------------------------------------------------------------------------
 constexpr int SETUP_W = 440;
-constexpr int SETUP_H = 310;
+constexpr int SETUP_H = 278;
 constexpr int UPDATE_DLG_H = 216;
 constexpr int ID_SETUP_EDIT = 3101;
 
-enum class SetupOutcome { Cancel, RunPortable, InstalledAndLaunched };
+enum class SetupOutcome { Cancel, InstalledAndLaunched };
 
 struct SetupUiState {
     HWND hwnd = nullptr;
@@ -2928,7 +4192,6 @@ struct SetupUiState {
     bool existingAllUsers = false;
 
     bool allUsers = false;
-    bool createShortcut = true;
     bool enableStartup = false;
     bool pathInvalid = false;
     std::wstring errorMsg;
@@ -2942,9 +4205,8 @@ struct SetupRects {
     Gdiplus::RectF radioAll;
     Gdiplus::RectF editBox;
     Gdiplus::RectF browseBtn;
-    Gdiplus::RectF chkShortcut;
     Gdiplus::RectF chkStartup;
-    Gdiplus::RectF portableBtn;
+    Gdiplus::RectF cancelBtn;
     Gdiplus::RectF primaryBtn;
 };
 
@@ -2961,10 +4223,9 @@ SetupRects GetSetupRects(HWND hwnd) {
     r.radioAll    = { pad + (w - pad * 2.0f) * 0.50f, 56.0f * s, (w - pad * 2.0f) * 0.50f, 26.0f * s };
     r.browseBtn   = { w - pad - 76.0f * s, 112.0f * s, 76.0f * s, 32.0f * s };
     r.editBox     = { pad, 112.0f * s, w - pad * 2.0f - 84.0f * s, 32.0f * s };
-    r.chkShortcut = { pad, 174.0f * s, w - pad * 2.0f, 24.0f * s };
-    r.chkStartup  = { pad, 204.0f * s, w - pad * 2.0f, 24.0f * s };
+    r.chkStartup  = { pad, 174.0f * s, w - pad * 2.0f, 24.0f * s };
     r.primaryBtn  = { w - pad - 104.0f * s, h - 18.0f * s - 32.0f * s, 104.0f * s, 32.0f * s };
-    r.portableBtn = { r.primaryBtn.X - 114.0f * s, r.primaryBtn.Y, 106.0f * s, 32.0f * s };
+    r.cancelBtn   = { r.primaryBtn.X - 92.0f * s, r.primaryBtn.Y, 84.0f * s, 32.0f * s };
     return r;
 }
 
@@ -3143,16 +4404,15 @@ void PaintSetupWindow(HWND hwnd) {
                              Gdiplus::RectF(pad, 149.0f * s, static_cast<float>(w) - pad * 2.0f, 20.0f * s), nullptr, &errBr);
             }
 
-            DrawCheckbox(g, r.chkShortcut, g_setup.createShortcut, L"Create Start Menu shortcut", s, cCard, cBorder, cActFill, cAmber, cTitle);
             DrawCheckbox(g, r.chkStartup, g_setup.enableStartup, L"Start with Windows (my account)", s, cCard, cBorder, cActFill, cAmber, cTitle);
         }
 
-        // Buttons: Run Portable + Install / Update
-        Gdiplus::GraphicsPath portPath;
-        AddRoundedRect(portPath, r.portableBtn.X, r.portableBtn.Y, r.portableBtn.Width, r.portableBtn.Height, r.portableBtn.Height * 0.5f);
-        g.FillPath(&cardBr, &portPath);
-        g.DrawPath(&border, &portPath);
-        g.DrawString(L"Run Portable", -1, &lblFont, r.portableBtn, &cfmt, &subBr);
+        // Buttons: Cancel + Install / Update
+        Gdiplus::GraphicsPath cancelPath;
+        AddRoundedRect(cancelPath, r.cancelBtn.X, r.cancelBtn.Y, r.cancelBtn.Width, r.cancelBtn.Height, r.cancelBtn.Height * 0.5f);
+        g.FillPath(&cardBr, &cancelPath);
+        g.DrawPath(&border, &cancelPath);
+        g.DrawString(L"Cancel", -1, &lblFont, r.cancelBtn, &cfmt, &subBr);
 
         Gdiplus::GraphicsPath primPath;
         AddRoundedRect(primPath, r.primaryBtn.X, r.primaryBtn.Y, r.primaryBtn.Width, r.primaryBtn.Height, r.primaryBtn.Height * 0.5f);
@@ -3172,9 +4432,9 @@ void PaintSetupWindow(HWND hwnd) {
     EndPaint(hwnd, &ps);
 }
 
-void FinishInstallAndLaunch(const std::wstring& targetExe, bool allUsers, bool createShortcut, bool enableStartup, bool isUpdate) {
+void FinishInstallAndLaunch(const std::wstring& targetExe, bool allUsers, bool enableStartup, bool isUpdate) {
     WriteInstallRecord(targetExe, allUsers);
-    if (createShortcut) {
+    if (!isUpdate) {
         CreateShortcutFile(GetStartMenuShortcutPath(allUsers), targetExe, GetParentDir(targetExe));
     }
     if (enableStartup || IsStartupEnabled()) {
@@ -3234,11 +4494,10 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
                 SetupRects r = GetSetupRects(hwnd);
-                bool hand = PtInGdiRect(r.portableBtn, pt.x, pt.y) || PtInGdiRect(r.primaryBtn, pt.x, pt.y);
+                bool hand = PtInGdiRect(r.cancelBtn, pt.x, pt.y) || PtInGdiRect(r.primaryBtn, pt.x, pt.y);
                 if (!g_setup.updateExistingMode) {
                     hand = hand || PtInGdiRect(r.radioUser, pt.x, pt.y) || PtInGdiRect(r.radioAll, pt.x, pt.y) ||
-                           PtInGdiRect(r.browseBtn, pt.x, pt.y) || PtInGdiRect(r.chkShortcut, pt.x, pt.y) ||
-                           PtInGdiRect(r.chkStartup, pt.x, pt.y);
+                           PtInGdiRect(r.browseBtn, pt.x, pt.y) || PtInGdiRect(r.chkStartup, pt.x, pt.y);
                 }
                 SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
                 return TRUE;
@@ -3250,8 +4509,8 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             int my = GET_Y_LPARAM(lParam);
             SetupRects r = GetSetupRects(hwnd);
 
-            if (PtInGdiRect(r.portableBtn, mx, my)) {
-                g_setup.outcome = SetupOutcome::RunPortable;
+            if (PtInGdiRect(r.cancelBtn, mx, my)) {
+                g_setup.outcome = SetupOutcome::Cancel;
                 DestroyWindow(hwnd);
                 return 0;
             }
@@ -3280,11 +4539,6 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     }
                     return 0;
                 }
-                if (PtInGdiRect(r.chkShortcut, mx, my)) {
-                    g_setup.createShortcut = !g_setup.createShortcut;
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
                 if (PtInGdiRect(r.chkStartup, mx, my)) {
                     g_setup.enableStartup = !g_setup.enableStartup;
                     InvalidateRect(hwnd, nullptr, FALSE);
@@ -3297,15 +4551,13 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     ? g_setup.existingExePath
                     : (GetSetupEditText() + L"\\SoundBalance.exe");
                 bool allUsers = g_setup.updateExistingMode ? g_setup.existingAllUsers : g_setup.allUsers;
-                bool mkShortcut = g_setup.updateExistingMode ? false : g_setup.createShortcut;
                 bool mkStartup = g_setup.updateExistingMode ? false : g_setup.enableStartup;
 
                 if ((allUsers || !CanWriteToDir(GetParentDir(targetExe))) && !IsProcessElevated()) {
                     std::wstring selfExe = GetSelfExePath();
                     std::wstring args = g_setup.updateExistingMode
                         ? (L"--apply-update \"" + targetExe + L"\"")
-                        : (L"--install-elevated \"" + targetExe + L"\" " +
-                           (mkShortcut ? L"1 " : L"0 ") + (mkStartup ? L"1" : L"0"));
+                        : (L"--install-elevated \"" + targetExe + L"\" " + (mkStartup ? L"1" : L"0"));
                     HINSTANCE res = ShellExecuteW(hwnd, L"runas", selfExe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
                     if (reinterpret_cast<INT_PTR>(res) > 32) {
                         g_setup.outcome = SetupOutcome::InstalledAndLaunched;
@@ -3316,7 +4568,7 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
                 std::wstring err;
                 if (CopySelfToTarget(targetExe, err)) {
-                    FinishInstallAndLaunch(targetExe, allUsers, mkShortcut, mkStartup, g_setup.updateExistingMode);
+                    FinishInstallAndLaunch(targetExe, allUsers, mkStartup, g_setup.updateExistingMode);
                     g_setup.outcome = SetupOutcome::InstalledAndLaunched;
                     DestroyWindow(hwnd);
                 } else {
@@ -3396,6 +4648,333 @@ SetupOutcome RunSetupOrUpdateDialog(HINSTANCE hInstance, bool updateExisting, co
     return g_setup.outcome;
 }
 
+
+// -----------------------------------------------------------------------------
+// Built-in Windows Settings Uninstaller Dialog (SoundBalance.exe --uninstall)
+// -----------------------------------------------------------------------------
+constexpr int UNINST_W = 420;
+constexpr int UNINST_H = 224;
+
+struct UninstallUiState {
+    std::wstring targetExe;
+    std::wstring targetDir;
+    bool allUsers = false;
+    bool deleteSettings = false;
+    bool done = false;
+    bool scheduleSelfDelete = false;
+};
+
+UninstallUiState g_uninst;
+
+struct UninstRects {
+    Gdiplus::RectF chkSettings;
+    Gdiplus::RectF cancelBtn;
+    Gdiplus::RectF primaryBtn;
+};
+
+UninstRects GetUninstRects(HWND hwnd) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    float s = GetScaleForWindow(hwnd);
+    float w = static_cast<float>(rc.right - rc.left);
+    float h = static_cast<float>(rc.bottom - rc.top);
+    float pad = 20.0f * s;
+
+    UninstRects r;
+    r.chkSettings = { pad, 118.0f * s, w - pad * 2.0f, 24.0f * s };
+    r.primaryBtn  = { w - pad - 98.0f * s, h - 18.0f * s - 32.0f * s, 98.0f * s, 32.0f * s };
+    r.cancelBtn   = { r.primaryBtn.X - 88.0f * s, r.primaryBtn.Y, 80.0f * s, 32.0f * s };
+    return r;
+}
+
+void PerformBuiltInUninstall(const std::wstring& targetExe, bool allUsers, bool deleteSettings) {
+    CloseOtherSoundBalanceProcesses();
+
+    std::wstring targetDir = GetParentDir(targetExe);
+
+    // Remove Start Menu shortcuts
+    std::wstring lnk = GetStartMenuShortcutPath(allUsers);
+    if (!lnk.empty()) DeleteFileW(lnk.c_str());
+    std::wstring otherLnk = GetStartMenuShortcutPath(!allUsers);
+    if (!otherLnk.empty()) DeleteFileW(otherLnk.c_str());
+
+    if (allUsers) {
+        wchar_t* startupDir = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_CommonStartup, 0, nullptr, &startupDir)) && startupDir) {
+            DeleteFileW((std::wstring(startupDir) + L"\\SoundBalance.lnk").c_str());
+            CoTaskMemFree(startupDir);
+        }
+    }
+
+    // Remove Start with Windows entry
+    SetStartupEnabled(false);
+
+    // Remove install & Windows Installed Apps registry entries
+    RegDeleteTreeW(HKEY_CURRENT_USER, kAppRegPath);
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, kAppRegPath);
+    RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallRegPath);
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, kUninstallRegPath);
+
+    if (deleteSettings) {
+        wchar_t* appData = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData)) && appData) {
+            std::wstring sdir = std::wstring(appData) + L"\\SoundBalance";
+            DeleteFileW((sdir + L"\\settings.json").c_str());
+            DeleteFileW((sdir + L"\\settings.json.tmp").c_str());
+            RemoveDirectoryW(sdir.c_str());
+            CoTaskMemFree(appData);
+        }
+    }
+
+    std::wstring selfLow = ToLowerBackslash(GetSelfExePath());
+    std::wstring targetLow = ToLowerBackslash(targetExe);
+    if (selfLow != targetLow) {
+        DeleteFileW(targetExe.c_str());
+        RemoveDirectoryW(targetDir.c_str());
+        g_uninst.scheduleSelfDelete = false;
+    } else {
+        g_uninst.scheduleSelfDelete = true;
+    }
+}
+
+void TriggerDeferredSelfDelete(const std::wstring& targetExe, const std::wstring& targetDir) {
+    if (targetExe.empty()) return;
+    std::wstring cmd = L"/c ping -n 2 127.0.0.1 >nul & del /f /q \"" + targetExe + L"\" & rmdir /q \"" + targetDir + L"\"";
+    ShellExecuteW(nullptr, L"open", L"cmd.exe", cmd.c_str(), nullptr, SW_HIDE);
+}
+
+void PaintUninstallWindow(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ oldBmp = SelectObject(memDC, memBmp);
+
+    {
+        Gdiplus::Graphics g(memDC);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        float s = GetScaleForWindow(hwnd);
+        bool light = IsLightTheme();
+
+        Gdiplus::Color cBg      = light ? Gdiplus::Color(255, 246, 244, 240) : Gdiplus::Color(255, 28, 27, 25);
+        Gdiplus::Color cCard    = light ? Gdiplus::Color(255, 255, 255, 255) : Gdiplus::Color(255, 38, 36, 33);
+        Gdiplus::Color cBorder  = light ? Gdiplus::Color(255, 212, 207, 197) : Gdiplus::Color(255, 62, 58, 52);
+        Gdiplus::Color cTitle   = light ? Gdiplus::Color(255, 28, 27, 25)    : Gdiplus::Color(255, 242, 240, 236);
+        Gdiplus::Color cSub     = light ? Gdiplus::Color(255, 92, 88, 82)    : Gdiplus::Color(255, 180, 176, 168);
+        Gdiplus::Color cAmber   = light ? Gdiplus::Color(255, 200, 138, 11)  : Gdiplus::Color(255, 230, 171, 36);
+        Gdiplus::Color cActFill = light ? Gdiplus::Color(255, 245, 230, 196) : Gdiplus::Color(255, 102, 74, 23);
+        Gdiplus::Color cActTxt  = light ? Gdiplus::Color(255, 138, 92, 0)    : Gdiplus::Color(255, 245, 200, 82);
+
+        Gdiplus::SolidBrush bg(cBg);
+        g.FillRectangle(&bg, 0, 0, w, h);
+        Gdiplus::Pen border(cBorder, 1.0f);
+        g.DrawRectangle(&border, 0.5f, 0.5f, static_cast<float>(w) - 1.0f, static_cast<float>(h) - 1.0f);
+
+        float pad = 20.0f * s;
+        DrawHeadphoneGlyph(g, pad + 9.0f * s, 26.0f * s, 18.0f * s, cAmber, 0.0f, 0.0f, false, s);
+
+        Gdiplus::FontFamily fam(L"Segoe UI");
+        Gdiplus::Font titleFont(&fam, 15.0f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font bodyFont(&fam, 12.0f * s, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font lblFont(&fam, 11.5f * s, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::SolidBrush titleBr(cTitle);
+        Gdiplus::SolidBrush subBr(cSub);
+        Gdiplus::SolidBrush cardBr(cCard);
+        Gdiplus::StringFormat cfmt;
+        cfmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+        cfmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+        UninstRects r = GetUninstRects(hwnd);
+
+        g.DrawString(g_uninst.done ? L"Sound Balance Removed" : L"Uninstall Sound Balance", -1, &titleFont,
+                     Gdiplus::RectF(pad + 28.0f * s, 16.0f * s, static_cast<float>(w) - pad * 2.0f - 28.0f * s, 24.0f * s),
+                     nullptr, &titleBr);
+
+        if (!g_uninst.done) {
+            std::wstring body = L"Remove Sound Balance from:\n" + g_uninst.targetDir;
+            g.DrawString(body.c_str(), -1, &bodyFont,
+                         Gdiplus::RectF(pad, 54.0f * s, static_cast<float>(w) - pad * 2.0f, 54.0f * s), nullptr, &subBr);
+
+            DrawCheckbox(g, r.chkSettings, g_uninst.deleteSettings, L"Also delete saved device balance settings",
+                         s, cCard, cBorder, cActFill, cAmber, cTitle);
+
+            Gdiplus::GraphicsPath canPath;
+            AddRoundedRect(canPath, r.cancelBtn.X, r.cancelBtn.Y, r.cancelBtn.Width, r.cancelBtn.Height, r.cancelBtn.Height * 0.5f);
+            g.FillPath(&cardBr, &canPath);
+            g.DrawPath(&border, &canPath);
+            g.DrawString(L"Cancel", -1, &lblFont, r.cancelBtn, &cfmt, &subBr);
+
+            Gdiplus::GraphicsPath uniPath;
+            AddRoundedRect(uniPath, r.primaryBtn.X, r.primaryBtn.Y, r.primaryBtn.Width, r.primaryBtn.Height, r.primaryBtn.Height * 0.5f);
+            Gdiplus::SolidBrush uniFill(cActFill);
+            g.FillPath(&uniFill, &uniPath);
+            Gdiplus::Pen uniBorder(cAmber, 1.0f);
+            g.DrawPath(&uniBorder, &uniPath);
+            Gdiplus::Font btnFont(&fam, 12.0f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::SolidBrush uniTxt(cActTxt);
+            g.DrawString(L"Uninstall", -1, &btnFont, r.primaryBtn, &cfmt, &uniTxt);
+        } else {
+            g.DrawString(L"Sound Balance, its Start Menu shortcut, and registry entries have been removed.", -1, &bodyFont,
+                         Gdiplus::RectF(pad, 58.0f * s, static_cast<float>(w) - pad * 2.0f, 64.0f * s), nullptr, &subBr);
+
+            Gdiplus::GraphicsPath clsPath;
+            AddRoundedRect(clsPath, r.primaryBtn.X, r.primaryBtn.Y, r.primaryBtn.Width, r.primaryBtn.Height, r.primaryBtn.Height * 0.5f);
+            Gdiplus::SolidBrush clsFill(cActFill);
+            g.FillPath(&clsFill, &clsPath);
+            Gdiplus::Pen clsBorder(cAmber, 1.0f);
+            g.DrawPath(&clsBorder, &clsPath);
+            Gdiplus::Font btnFont(&fam, 12.0f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::SolidBrush clsTxt(cActTxt);
+            g.DrawString(L"Close", -1, &btnFont, r.primaryBtn, &cfmt, &clsTxt);
+        }
+    }
+
+    BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+    SelectObject(memDC, oldBmp);
+    DeleteObject(memBmp);
+    DeleteDC(memDC);
+    EndPaint(hwnd, &ps);
+}
+
+LRESULT CALLBACK UninstallWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_PAINT:
+            PaintUninstallWindow(hwnd);
+            return 0;
+
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                UninstRects r = GetUninstRects(hwnd);
+                bool hand = PtInGdiRect(r.primaryBtn, pt.x, pt.y);
+                if (!g_uninst.done) {
+                    hand = hand || PtInGdiRect(r.cancelBtn, pt.x, pt.y) || PtInGdiRect(r.chkSettings, pt.x, pt.y);
+                }
+                SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+
+        case WM_LBUTTONDOWN: {
+            int mx = GET_X_LPARAM(lParam);
+            int my = GET_Y_LPARAM(lParam);
+            UninstRects r = GetUninstRects(hwnd);
+
+            if (g_uninst.done) {
+                if (PtInGdiRect(r.primaryBtn, mx, my)) DestroyWindow(hwnd);
+                return 0;
+            }
+            if (PtInGdiRect(r.cancelBtn, mx, my)) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (PtInGdiRect(r.chkSettings, mx, my)) {
+                g_uninst.deleteSettings = !g_uninst.deleteSettings;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (PtInGdiRect(r.primaryBtn, mx, my)) {
+                bool needAdmin = (g_uninst.allUsers || !CanWriteToDir(g_uninst.targetDir)) && !IsProcessElevated();
+                if (needAdmin) {
+                    std::wstring selfExe = GetSelfExePath();
+                    std::wstring args = g_uninst.deleteSettings ? L"--uninstall-elevated-del" : L"--uninstall-elevated";
+                    HINSTANCE res = ShellExecuteW(hwnd, L"runas", selfExe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
+                    if (reinterpret_cast<INT_PTR>(res) > 32) {
+                        DestroyWindow(hwnd);
+                    }
+                    return 0;
+                }
+                PerformBuiltInUninstall(g_uninst.targetExe, g_uninst.allUsers, g_uninst.deleteSettings);
+                g_uninst.done = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            float s = GetScaleForWindow(hwnd);
+            if (my < static_cast<int>(std::lround(46 * s))) {
+                ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            }
+            return 0;
+        }
+
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE || (g_uninst.done && (wParam == VK_RETURN || wParam == VK_SPACE))) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+
+        case WM_DESTROY:
+            if (g_uninst.done && g_uninst.scheduleSelfDelete) {
+                TriggerDeferredSelfDelete(g_uninst.targetExe, g_uninst.targetDir);
+            }
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+int RunBuiltInUninstallDialog(HINSTANCE hInstance, bool elevatedAuto, bool delSettings) {
+    g_uninst = UninstallUiState{};
+    std::wstring recVer;
+    if (!ReadInstallRecord(g_uninst.targetExe, g_uninst.allUsers, recVer)) {
+        g_uninst.targetExe = GetSelfExePath();
+        g_uninst.allUsers = (ToLowerBackslash(g_uninst.targetExe).find(L"\\program files") != std::wstring::npos);
+    }
+    g_uninst.targetDir = GetParentDir(g_uninst.targetExe);
+
+    WNDCLASSEXW uwc{};
+    uwc.cbSize = sizeof(uwc);
+    uwc.lpfnWndProc = UninstallWndProc;
+    uwc.hInstance = hInstance;
+    uwc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
+    uwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    uwc.lpszClassName = kUninstallClass;
+    RegisterClassExW(&uwc);
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    GetMonitorInfoW(hMon, &mi);
+
+    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kUninstallClass, L"Uninstall Sound Balance", WS_POPUP,
+                                mi.rcWork.left, mi.rcWork.top, UNINST_W, UNINST_H, nullptr, nullptr, hInstance, nullptr);
+    float s = GetScaleForWindow(hwnd);
+    int w = static_cast<int>(std::lround(UNINST_W * s));
+    int h = static_cast<int>(std::lround(UNINST_H * s));
+    int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - w) / 2;
+    int y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2;
+
+    DWORD cornerPref = DWMWCP_ROUND;
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
+    ApplyDwmThemeToWindow(hwnd);
+
+    if (elevatedAuto) {
+        g_uninst.deleteSettings = delSettings;
+        PerformBuiltInUninstall(g_uninst.targetExe, g_uninst.allUsers, delSettings);
+        g_uninst.done = true;
+    }
+
+    SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    SetForegroundWindow(hwnd);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
 
 LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -3547,7 +5126,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     std::wstring cmdLine = lpCmdLine ? std::wstring(lpCmdLine) : std::wstring();
     bool isAutoStart = (cmdLine.find(L"--startup") != std::wstring::npos);
     bool isUpdatedLaunch = (cmdLine.find(L"--updated") != std::wstring::npos);
-    bool isPortableFlag = (cmdLine.find(L"--portable") != std::wstring::npos);
+
+    // 0. Handle --uninstall (from Windows Settings -> Installed apps or Start Menu)
+    if (cmdLine.find(L"--uninstall-elevated") != std::wstring::npos) {
+        bool delSet = (cmdLine.find(L"--uninstall-elevated-del") != std::wstring::npos);
+        int rc = RunBuiltInUninstallDialog(hInstance, true, delSet);
+        Gdiplus::GdiplusShutdown(g_app.gdiplusToken);
+        CoUninitialize();
+        return rc;
+    }
+    if (cmdLine.find(L"--uninstall") != std::wstring::npos) {
+        int rc = RunBuiltInUninstallDialog(hInstance, false, false);
+        Gdiplus::GdiplusShutdown(g_app.gdiplusToken);
+        CoUninitialize();
+        return rc;
+    }
 
     // 1. Handle --apply-update "<targetExe>" (in-app updater or elevated manual update)
     if (cmdLine.find(L"--apply-update") != std::wstring::npos) {
@@ -3568,21 +5161,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         return 0;
     }
 
-    // 2. Handle --install-elevated "<targetExe>" <shortcut01> <startup01>
+    // 2. Handle --install-elevated "<targetExe>" <startup01>
     if (cmdLine.find(L"--install-elevated") != std::wstring::npos) {
         size_t q1 = cmdLine.find(L'"');
         size_t q2 = (q1 != std::wstring::npos) ? cmdLine.find(L'"', q1 + 1) : std::wstring::npos;
         if (q1 != std::wstring::npos && q2 != std::wstring::npos) {
             std::wstring targetExe = cmdLine.substr(q1 + 1, q2 - q1 - 1);
             std::wstring rest = cmdLine.substr(q2 + 1);
-            bool mkShortcut = (rest.find(L"1") != std::wstring::npos);
-            size_t firstFlag = rest.find_first_of(L"01");
-            size_t secondFlag = (firstFlag != std::wstring::npos) ? rest.find_first_of(L"01", firstFlag + 1) : std::wstring::npos;
-            if (firstFlag != std::wstring::npos) mkShortcut = (rest[firstFlag] == L'1');
-            bool mkStartup = (secondFlag != std::wstring::npos && rest[secondFlag] == L'1');
+            bool mkStartup = (rest.find(L'1') != std::wstring::npos);
             std::wstring err;
             if (CopySelfToTarget(targetExe, err)) {
-                FinishInstallAndLaunch(targetExe, true, mkShortcut, mkStartup, false);
+                FinishInstallAndLaunch(targetExe, true, mkStartup, false);
             }
         }
         Gdiplus::GdiplusShutdown(g_app.gdiplusToken);
@@ -3591,19 +5180,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     }
 
     // 3. Smart Self-Relocation: if launched manually outside an install folder (e.g. Downloads),
-    //    offer 1-click Update (if already installed) or First-Run Setup (or Run Portable).
+    //    offer 1-click Update (if already installed) or First-Run Setup.
     bool runningAllUsers = false;
     bool alreadyInstalled = IsRunningFromInstalledLocation(runningAllUsers);
-    if (!alreadyInstalled && !isAutoStart && !isUpdatedLaunch && !isPortableFlag) {
+    if (!alreadyInstalled && !isAutoStart && !isUpdatedLaunch) {
         std::wstring exExe, exVer;
         bool exAll = false;
         bool hasExisting = ReadInstallRecord(exExe, exAll, exVer);
-        SetupOutcome out = RunSetupOrUpdateDialog(hInstance, hasExisting, exExe, exAll, exVer);
-        if (out != SetupOutcome::RunPortable) {
-            Gdiplus::GdiplusShutdown(g_app.gdiplusToken);
-            CoUninitialize();
-            return 0;
-        }
+        RunSetupOrUpdateDialog(hInstance, hasExisting, exExe, exAll, exVer);
+        Gdiplus::GdiplusShutdown(g_app.gdiplusToken);
+        CoUninitialize();
+        return 0;
     } else if (alreadyInstalled) {
         // Ensure Registry InstallPath & Version stay up to date
         WriteInstallRecord(GetSelfExePath(), runningAllUsers);
@@ -3656,6 +5243,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     tipWc.hInstance = hInstance;
     tipWc.lpszClassName = kTipClass;
     RegisterClassExW(&tipWc);
+
 
     WNDCLASSEXW noticeWc{};
     noticeWc.cbSize = sizeof(noticeWc);
