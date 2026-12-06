@@ -3,6 +3,11 @@
 
 [![Download EXE](https://img.shields.io/github/v/release/tyrooooooo/SoundBalance?label=Download%20EXE&style=for-the-badge&color=1B5E20)](https://github.com/tyrooooooo/SoundBalance/releases/latest/download/SoundBalance.exe)
 
+> [!IMPORTANT]
+> **Windows blocked `SoundBalance.exe` or won't open it?**
+> Because the release binary isn't code-signed yet, Windows may flag downloads from GitHub:
+> - **SmartScreen ("Windows protected your PC"):** Click **More info** → **Run anyway**.
+> - **File blocked by Windows:** Right-click `SoundBalance.exe` → **Properties** → check **Unblock** at the bottom of the **General** tab → **Apply** → **OK**.
 
 A tiny Windows 11 system-tray slider to balance Left and Right audio—made for broken or uneven earphones where one side is quieter than the other.
 
